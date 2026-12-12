@@ -35,6 +35,24 @@ jobs:
           else echo "ERROR: no ld.lld found" && exit 1; fi
           ld.lld --version | head -1
 
+      - name: Cache vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            src/thirdparty/vcpkg/packages
+            src/thirdparty/vcpkg/installed
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('src/thirdparty/vcpkg/vcpkg.json', 'src/thirdparty/vcpkg/ports/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
+
+      - name: Cache cmake build dir
+        uses: actions/cache@v4
+        with:
+          path: src/out/build/linux-release
+          key: cmake-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            cmake-${{ runner.os }}-
+
       - name: Clone LibertyRecomp
         run: git clone --depth 1 https://github.com/OZORDI/LibertyRecomp.git src
 
@@ -46,14 +64,44 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
-          # CMake 3.31 removed FindPythonInterp.cmake, but glslang/spirv-tools still
-          # call find_package(PythonInterp). Provide a shim so they resolve.
-          mkdir -p /tmp/pythoninterp-shim
-          echo 'set(PythonInterp_FOUND TRUE)' > /tmp/pythoninterp-shim/PythonInterpConfig.cmake
-          echo 'set(PythonInterp_EXECUTABLE /usr/bin/python3)' >> /tmp/pythoninterp-shim/PythonInterpConfig.cmake
-          echo 'set(PythonInterp_VERSION_STRING 3.12.3)' >> /tmp/pythoninterp-shim/PythonInterpConfig.cmake
-          echo 'set(PythonInterp_LIBRARIES )' >> /tmp/pythoninterp-shim/PythonInterpConfig.cmake
-          cmake --preset linux-release -DCMAKE_PREFIX_PATH="/tmp/pythoninterp-shim" -DPython3_EXECUTABLE=/usr/bin/python3
+          # CMake 3.28+ (ubuntu-24.04) removed FindPythonInterp.cmake, which
+          # glslang/spirv-tools require via find_package(PythonInterp 3 REQUIRED).
+          # Provide a shim module so they resolve (the error explicitly asks for
+          # FindPythonInterp.cmake in CMAKE_MODULE_PATH).
+          mkdir -p cmake-modules
+          cat > cmake-modules/FindPythonInterp.cmake <<'PYEOF'
+# Shim: FindPythonInterp.cmake (removed from CMake 3.19+; spirv-tools requires it).
+find_program(PythonInterp_EXECUTABLE NAMES python3 python)
+if(PythonInterp_EXECUTABLE)
+  execute_process(
+    COMMAND ${PythonInterp_EXECUTABLE} -c "import sys; print('.'.join(sys.version.split('.')[:2]))"
+    OUTPUT_VARIABLE PythonInterp_VERSION
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  include(FindPackageHandleStandardArgs)
+  find_package_handle_standard_args(PythonInterp
+    FOUND_VAR PythonInterp_FOUND
+    REQUIRED_VARS PythonInterp_EXECUTABLE
+    VERSION_VAR PythonInterp_VERSION)
+else()
+  set(PythonInterp_FOUND FALSE)
+endif()
+mark_as_advanced(PythonInterp_EXECUTABLE PythonInterp_VERSION)
+PYEOF
+          export VCPKG_ROOT="$PWD/thirdparty/vcpkg"
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+          # Replicates the "linux-release" preset from CMakePresets.json, plus
+          # CMAKE_MODULE_PATH so the FindPythonInterp.cmake shim is discovered.
+          cmake -S . -B out/build/linux-release \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=TRUE \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/thirdparty/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=x64-linux \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$PWD/toolchains/linux-clang.cmake" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_MODULE_PATH="$PWD/cmake-modules"
 
       - name: Build
         working-directory: src

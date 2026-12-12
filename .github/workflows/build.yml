@@ -70,25 +70,27 @@ jobs:
           # FindPythonInterp.cmake in CMAKE_MODULE_PATH).
           mkdir -p cmake-modules
           cat > cmake-modules/FindPythonInterp.cmake <<'PYEOF'
-# Shim: FindPythonInterp.cmake (removed from CMake 3.19+; spirv-tools requires it).
-find_program(PythonInterp_EXECUTABLE NAMES python3 python)
-if(PythonInterp_EXECUTABLE)
-  execute_process(
-    COMMAND ${PythonInterp_EXECUTABLE} -c "import sys; print('.'.join(sys.version.split('.')[:2]))"
-    OUTPUT_VARIABLE PythonInterp_VERSION
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-  )
-  include(FindPackageHandleStandardArgs)
-  find_package_handle_standard_args(PythonInterp
-    FOUND_VAR PythonInterp_FOUND
-    REQUIRED_VARS PythonInterp_EXECUTABLE
-    VERSION_VAR PythonInterp_VERSION)
-else()
-  set(PythonInterp_FOUND FALSE)
-endif()
-mark_as_advanced(PythonInterp_EXECUTABLE PythonInterp_VERSION)
-PYEOF
+          # Shim: FindPythonInterp.cmake (removed from CMake 3.19+; spirv-tools requires it).
+          find_program(PythonInterp_EXECUTABLE NAMES python3 python)
+          if(PythonInterp_EXECUTABLE)
+          execute_process(
+          COMMAND ${PythonInterp_EXECUTABLE} -c "import sys; print('.'.join(sys.version.split('.')[:2]))"
+          OUTPUT_VARIABLE PythonInterp_VERSION
+          OUTPUT_STRIP_TRAILING_WHITESPACE
+          ERROR_QUIET
+          )
+          include(FindPackageHandleStandardArgs)
+          find_package_handle_standard_args(PythonInterp
+          FOUND_VAR PythonInterp_FOUND
+          REQUIRED_VARS PythonInterp_EXECUTABLE
+          VERSION_VAR PythonInterp_VERSION)
+          set(PYTHONINTERP_FOUND ${PythonInterp_FOUND})
+          set(PythonInterp_VERSION_STRING ${PythonInterp_VERSION})
+          else()
+          set(PythonInterp_FOUND FALSE)
+          endif()
+          mark_as_advanced(PythonInterp_EXECUTABLE PythonInterp_VERSION)
+          PYEOF
           export VCPKG_ROOT="$PWD/thirdparty/vcpkg"
           export CMAKE_POLICY_VERSION_MINIMUM=3.5
           # Replicates the "linux-release" preset from CMakePresets.json, plus

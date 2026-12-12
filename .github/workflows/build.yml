@@ -29,7 +29,10 @@ jobs:
           clang --version | head -2
           cmake --version | head -1
           # Ensure ld.lld symlink exists for clang's -fuse-ld=lld
-          sudo ln -sf /usr/bin/ld.lld-15 /usr/bin/ld.lld 2>/dev/null || sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld 2>/dev/null || true
+          if [ -f /usr/bin/ld.lld-15 ]; then sudo ln -sf /usr/bin/ld.lld-15 /usr/bin/ld.lld;
+          elif [ -f /usr/bin/ld.lld-18 ]; then sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld;
+          elif [ -f /usr/bin/ld.lld ]; then echo "ld.lld already present";
+          else echo "ERROR: no ld.lld found" && exit 1; fi
           ld.lld --version | head -1
 
       - name: Clone LibertyRecomp
@@ -43,7 +46,7 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
-          cmake --preset linux-release 2>&1 | tail -80
+          cmake --preset linux-release
 
       - name: Build
         working-directory: src

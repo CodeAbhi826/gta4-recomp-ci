@@ -97,9 +97,11 @@ jobs:
           export CMAKE_POLICY_VERSION_MINIMUM=3.5
           # Replicates the "linux-release" preset from CMakePresets.json, plus
           # CMAKE_MODULE_PATH so the FindPythonInterp.cmake shim is discovered.
+          # rexglue-sdk-main uses std::expected (C++23), so bump the standard.
           cmake -S . -B out/build/linux-release \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=23 \
             -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=TRUE \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/thirdparty/vcpkg/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=x64-linux \

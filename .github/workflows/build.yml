@@ -49,12 +49,10 @@ jobs:
           # CMake 3.31 removed FindPythonInterp.cmake, but glslang/spirv-tools still
           # call find_package(PythonInterp). Provide a shim so they resolve.
           mkdir -p /tmp/pythoninterp-shim
-          cat > /tmp/pythoninterp-shim/PythonInterpConfig.cmake << 'PYEOF'
-set(PythonInterp_FOUND TRUE)
-set(PythonInterp_EXECUTABLE /usr/bin/python3)
-set(PythonInterp_VERSION_STRING 3.12.3)
-set(PythonInterp_LIBRARIES )
-PYEOF
+          echo 'set(PythonInterp_FOUND TRUE)' > /tmp/pythoninterp-shim/PythonInterpConfig.cmake
+          echo 'set(PythonInterp_EXECUTABLE /usr/bin/python3)' >> /tmp/pythoninterp-shim/PythonInterpConfig.cmake
+          echo 'set(PythonInterp_VERSION_STRING 3.12.3)' >> /tmp/pythoninterp-shim/PythonInterpConfig.cmake
+          echo 'set(PythonInterp_LIBRARIES )' >> /tmp/pythoninterp-shim/PythonInterpConfig.cmake
           cmake --preset linux-release -DCMAKE_PREFIX_PATH="/tmp/pythoninterp-shim" -DPython3_EXECUTABLE=/usr/bin/python3
 
       - name: Build

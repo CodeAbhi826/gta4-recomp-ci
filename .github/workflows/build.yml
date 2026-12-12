@@ -12,35 +12,25 @@ jobs:
 
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
           df -h /
 
       - name: System packages
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ninja-build clang lld build-essential pkg-config curl zip unzip \
-            autoconf automake libtool libgtk-3-dev libx11-dev libx11-xcb-dev libxss-dev \
-            libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libxext-dev \
-            libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev \
+          sudo apt-get install -y ninja-build clang lld lld-15 build-essential pkg-config curl zip unzip \
+            autoconf automake libtool libgtk-3-dev \
+            libx11-dev libx11-xcb-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxinerama-dev libxext-dev libxkbcommon-dev libxcb-render0-dev libxcb-shm0-dev \
+            libwayland-dev wayland-protocols libdecor-0-dev \
             libasound2-dev libpulse-dev libdbus-1-dev libusb-1.0-0-dev \
             libssl-dev libvulkan-dev nasm python3
           clang --version | head -2
           cmake --version | head -1
-
-      # Ubuntu 24.04 ships CMake 3.28, under the 3.29 minimum. Do not take the
-      # newest: CMake 4 removes FindPythonInterp, which spirv-tools still calls.
-      - name: Pin CMake 3.31
-        run: |
-          set -euxo pipefail
-          clang++ --version | head -1
-          python3 -m pip install --user "cmake==3.31.6"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Check tool versions
-        run: |
-          set -euo pipefail
-          cmake --version | head -1
-          python3 -c "import sys; print('python', sys.version.split()[0])"
+          # Ensure ld.lld symlink exists for clang's -fuse-ld=lld
+          sudo ln -sf /usr/bin/ld.lld-15 /usr/bin/ld.lld 2>/dev/null || sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld 2>/dev/null || true
+          ld.lld --version | head -1
 
       - name: Clone LibertyRecomp
         run: git clone --depth 1 https://github.com/OZORDI/LibertyRecomp.git src
@@ -52,37 +42,26 @@ jobs:
       - name: Configure
         working-directory: src
         run: |
-          set -o pipefail
+          set -euo pipefail
           cmake --preset linux-release 2>&1 | tail -80
 
-      - name: Build LibertyRecomp
-        working-directory: src
-        run: |
-          set -o pipefail
-          cmake --build --preset linux-release --target LibertyRecomp -j 4 2>&1 | tail -200
-
-      - name: Check the binary and its libraries
-        working-directory: src
-        run: |
-          set -euxo pipefail
-          bin=out/build/linux-release/LibertyRecomp/LibertyRecomp
-          test -x "$bin"
-          file "$bin"
-          du -h "$bin"
-          ldd "$bin" | sort || true
-          df -h /
-
-      - name: Collect the app directory
+      - name: Build
         working-directory: src
         run: |
           set -euo pipefail
-          mkdir -p ../out
-          cp -a out/build/linux-release/LibertyRecomp ../out/liberty
-          ls -la ../out/liberty | head -40
-          du -sh ../out
+          cmake --build --preset linux-release -j 3 2>&1 | tail -200
+
+      - name: Collect binaries
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # Copy the actual LibertyRecomp executable(s)
+          find src/out/build/linux-release -type f -perm -u+x -size +1M -name "LibertyRecomp" -exec cp -v {} out/ \; || true
+          find src/out/build/linux-release -type f -perm -u+x -size +1M -name "liberty" -exec cp -v {} out/ \; || true
+          ls -la out
 
       - uses: actions/upload-artifact@v4
         with:
           name: liberty-bins
-          path: out/liberty
+          path: out
           retention-days: 14

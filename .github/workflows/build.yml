@@ -128,24 +128,6 @@ jobs:
           PYEOF
           head -8 src/tools/liberty_debugger/command_parser.h
 
-      - name: Patch snappy AVX2 guard
-        run: |
-          set -euo pipefail
-          # snappy.cc MemCopy64 guards _mm256_lddqu_si256/__m256i (AVX2
-          # intrinsics) with __AVX__ only; build uses -march=sandybridge
-          # (AVX without AVX2), so __m256i is unknown. Guard on __AVX2__.
-          python3 - <<'PYEOF'
-          from pathlib import Path
-          p = Path("src/glue/rexglue-sdk-main/thirdparty/snappy/snappy.cc")
-          s = p.read_text()
-          old = "#if defined(__x86_64__) && defined(__AVX__)"
-          assert s.count(old) == 1, "snappy AVX guard anchor"
-          s = s.replace(old, "#if defined(__x86_64__) && defined(__AVX2__)", 1)
-          p.write_text(s)
-          print("patched snappy.cc: AVX -> AVX2 guard")
-          PYEOF
-          grep -n "__AVX2__" src/glue/rexglue-sdk-main/thirdparty/snappy/snappy.cc | head -5
-
       - name: Patch rpf_extractor Linux OpenSSL
         run: |
           set -euo pipefail
@@ -203,6 +185,26 @@ jobs:
       - name: Fetch submodules and vcpkg
         working-directory: src
         run: python3 tools/setup_repo.py
+
+      - name: Patch snappy AVX2 guard
+        run: |
+          set -euo pipefail
+          # NOTE: must run after Fetch submodules - snappy is a submodule
+          # (glue/rexglue-sdk-main/thirdparty/snappy), absent after clone.
+          # snappy.cc MemCopy64 guards _mm256_lddqu_si256/__m256i (AVX2
+          # intrinsics) with __AVX__ only; build uses -march=sandybridge
+          # (AVX without AVX2), so __m256i is unknown. Guard on __AVX2__.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/glue/rexglue-sdk-main/thirdparty/snappy/snappy.cc")
+          s = p.read_text()
+          old = "#if defined(__x86_64__) && defined(__AVX__)"
+          assert s.count(old) == 1, "snappy AVX guard anchor"
+          s = s.replace(old, "#if defined(__x86_64__) && defined(__AVX2__)", 1)
+          p.write_text(s)
+          print("patched snappy.cc: AVX -> AVX2 guard")
+          PYEOF
+          grep -n "__AVX2__" src/glue/rexglue-sdk-main/thirdparty/snappy/snappy.cc | head -5
 
       - name: Configure
         working-directory: src

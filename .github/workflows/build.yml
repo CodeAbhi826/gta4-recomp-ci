@@ -185,15 +185,28 @@ jobs:
         working-directory: src
         run: |
           set -uo pipefail
+          set +e
           # -k 0: keep building after failures so one run collects ALL
           # compile errors instead of stopping at the first (source-level
           # missing-include errors are independent per TU).
-          cmake --build --preset linux-release -j 3 -- -k 0 >../build.log 2>&1; rc=$?
+          # NOTE: GHA invokes bash -e; "set -uo pipefail" does not clear -e,
+          # so set +e is required or the script dies at the cmake line.
+          rc=0
+          cmake --build --preset linux-release -j 3 -- -k 0 >../build.log 2>&1 || rc=$?
           echo "=== build errors (grep) ==="
           grep -E "error:|FAILED:" ../build.log | head -300 || true
           echo "=== build log tail ==="
           tail -200 ../build.log
           exit $rc
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Collect binaries
         run: |

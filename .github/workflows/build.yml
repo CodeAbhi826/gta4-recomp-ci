@@ -128,6 +128,78 @@ jobs:
           PYEOF
           head -8 src/tools/liberty_debugger/command_parser.h
 
+      - name: Patch snappy AVX2 guard
+        run: |
+          set -euo pipefail
+          # snappy.cc MemCopy64 guards _mm256_lddqu_si256/__m256i (AVX2
+          # intrinsics) with __AVX__ only; build uses -march=sandybridge
+          # (AVX without AVX2), so __m256i is unknown. Guard on __AVX2__.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/glue/rexglue-sdk-main/thirdparty/snappy/snappy.cc")
+          s = p.read_text()
+          old = "#if defined(__x86_64__) && defined(__AVX__)"
+          assert s.count(old) == 1, "snappy AVX guard anchor"
+          s = s.replace(old, "#if defined(__x86_64__) && defined(__AVX2__)", 1)
+          p.write_text(s)
+          print("patched snappy.cc: AVX -> AVX2 guard")
+          PYEOF
+          grep -n "__AVX2__" src/glue/rexglue-sdk-main/thirdparty/snappy/snappy.cc | head -5
+
+      - name: Patch rpf_extractor Linux OpenSSL
+        run: |
+          set -euo pipefail
+          # rpf_extractor.cpp #else (Linux) branch included macOS
+          # CommonCrypto and called CCCrypt. Implement the same AES-256-ECB
+          # x16 decrypt with OpenSSL EVP on Linux, and link OpenSSL::Crypto.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/install/rpf_extractor.cpp")
+          s = p.read_text()
+          old_inc = "#include <CommonCrypto/CommonCrypto.h>\n#endif\n\nnamespace RpfExtractor"
+          assert s.count(old_inc) == 1, "rpf include anchor"
+          s = s.replace(old_inc, "#include <openssl/evp.h>\n#endif\n\nnamespace RpfExtractor", 1)
+          old_else = "#else\n        // macOS/iOS CommonCrypto"
+          assert s.count(old_else) == 1, "rpf decrypt else anchor"
+          s = s.replace(old_else, "#elif defined(__APPLE__)\n        // macOS/iOS CommonCrypto", 1)
+          old_end = "        return true;\n#endif\n    }"
+          assert s.count(old_end) == 1, "rpf decrypt end anchor"
+          linux = "\n".join([
+              "        return true;",
+              "#else",
+              "        // Linux: OpenSSL EVP AES-256-ECB, decrypt 16 times like SparkIV",
+              "        for (int round = 0; round < 16; round++) {",
+              "            EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();",
+              "            if (!ctx) return false;",
+              "            bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_ecb(), nullptr, key.data(), nullptr) == 1;",
+              "            std::vector<uint8_t> out(dataLen + EVP_MAX_BLOCK_LENGTH);",
+              "            int outLen = 0;",
+              "            if (ok) ok = EVP_CIPHER_CTX_set_padding(ctx, 0) == 1;",
+              "            if (ok) ok = EVP_DecryptUpdate(ctx, out.data(), &outLen, data.data(), (int)dataLen) == 1;",
+              "            if (ok) { int finalLen = 0; ok = EVP_DecryptFinal_ex(ctx, out.data() + outLen, &finalLen) == 1; }",
+              "            EVP_CIPHER_CTX_free(ctx);",
+              "            if (!ok) return false;",
+              "            std::memcpy(data.data(), out.data(), dataLen);",
+              "        }",
+              "        return true;",
+              "#endif",
+              "    }",
+          ])
+          s = s.replace(old_end, linux, 1)
+          p.write_text(s)
+          print("patched rpf_extractor.cpp: Linux OpenSSL EVP branch")
+          c = Path("src/LibertyRecomp/CMakeLists.txt")
+          cs = c.read_text()
+          old_cmake = "    liberty_debugger\n)\n\n# SDL3"
+          assert cs.count(old_cmake) == 1, "LibertyRecomp CMake anchor"
+          new_cmake = "    liberty_debugger\n)\n\n# Linux RPF AES uses OpenSSL EVP (rpf_extractor.cpp)\nif (CMAKE_SYSTEM_NAME STREQUAL \"Linux\")\n    find_package(OpenSSL REQUIRED)\n    target_link_libraries(LibertyRecomp PRIVATE OpenSSL::Crypto)\nendif()\n\n# SDL3"
+          cs = cs.replace(old_cmake, new_cmake, 1)
+          c.write_text(cs)
+          print("patched LibertyRecomp/CMakeLists.txt: link OpenSSL::Crypto on Linux")
+          PYEOF
+          grep -n "openssl/evp\|EVP_aes_256_ecb" src/LibertyRecomp/install/rpf_extractor.cpp
+          grep -n "OpenSSL::Crypto" src/LibertyRecomp/CMakeLists.txt
+
       - name: Fetch submodules and vcpkg
         working-directory: src
         run: python3 tools/setup_repo.py

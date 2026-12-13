@@ -158,6 +158,75 @@ jobs:
           PYEOF
           head -8 src/tools/liberty_debugger/command_parser.h
 
+      - name: Patch ppc_context.h PPC compat shim (SDK 0.7.5 renames)
+        run: |
+          set -euo pipefail
+          # graine SDK 0.7.5 renamed PPC_* -> REX_* (gta4_init.h) and dropped
+          # PPC_FUNC/PPC_LOOKUP_FUNC/PPC_LOAD_*/PPC_STORE_* macros. Liberty's
+          # ppc_context.h shim only aliased IMAGE/CODE. Complete it using the
+          # SDK's own definitions: REX_MEMORY_SIZE (gta4_init.h:127),
+          # REX_FUNC/REX_EXTERN (rex/ppc/context.h:50-51), REX_LOAD/STORE
+          # (gta4_init.h:115-125), REX_FUNC_PROLOGUE (gta4_init.h:91), and the
+          # function-table slot math from Memory::SetFunction
+          # (xmemory.cpp: table_base=image_base+image_size, +(guest-code_base)*2).
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/cpu/ppc_context.h")
+          s = p.read_text()
+          old = """#include <rex/ppc/context.h>
+          #include <rex/ppc/function.h>"""
+          new = """#include <rex/ppc/context.h>
+          #include <rex/ppc/function.h>
+
+          // SDK 0.7.5 removed the legacy PPC_* names; complete the alias shim so
+          // Liberty's kernel/memory.h, kernel/function.h and patches/ compile
+          // unchanged. Values are the SDK's own REX_* definitions (see above).
+          #define PPC_MEMORY_SIZE REX_MEMORY_SIZE
+          #define PPC_FUNC(x) REX_FUNC(x)
+          #define PPC_FUNC_IMPL(x) REX_EXTERN(x)
+          #define PPC_FUNC_PROLOGUE() REX_FUNC_PROLOGUE()
+          #define PPC_LOAD_U8(x) REX_LOAD_U8(x)
+          #define PPC_LOAD_U16(x) REX_LOAD_U16(x)
+          #define PPC_LOAD_U32(x) REX_LOAD_U32(x)
+          #define PPC_LOAD_U64(x) REX_LOAD_U64(x)
+          #define PPC_STORE_U8(x, y) REX_STORE_U8(x, y)
+          #define PPC_STORE_U16(x, y) REX_STORE_U16(x, y)
+          #define PPC_STORE_U32(x, y) REX_STORE_U32(x, y)
+          #define PPC_STORE_U64(x, y) REX_STORE_U64(x, y)
+          #define PPC_LOOKUP_FUNC(base_, guest_) \\
+              (*(PPCFunc**)((base_) + ((REX_IMAGE_BASE + REX_IMAGE_SIZE) + \\
+                            (uint64_t(uint32_t(guest_) - uint32_t(REX_CODE_BASE)) * 2))))
+          #define PPC_CALL_INDIRECT_FUNC(addr_) PPC_LOOKUP_FUNC(base, addr_)(ctx, base)"""
+          assert s.count(old) == 1, "ppc_context.h anchor"
+          p.write_text(s.replace(old, new, 1))
+          print("patched ppc_context.h: PPC compat shim")
+          PYEOF
+          grep -n "PPC_LOOKUP_FUNC\|PPC_MEMORY_SIZE" src/LibertyRecomp/cpu/ppc_context.h | head -4
+
+      - name: Patch motion qualifier + imgui SDL_TRUE
+        run: |
+          set -euo pipefail
+          # gta4_motion_patches.cpp:214 uses the namespace-scope static
+          # s_motionPreferencesEnabled unqualified inside an extern "C" hook
+          # defined outside namespace MotionPatches.
+          # imgui_impl_sdl3.cpp: SDL3 oldnames header remaps SDL_TRUE/FALSE to
+          # renamed_* symbols that are not linked; use bool literals.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/patches/gta4_motion_patches.cpp")
+          s = p.read_text()
+          old = "    bool userPrefEnabled = s_motionPreferencesEnabled;"
+          assert s.count(old) == 1, "motion qualifier anchor"
+          p.write_text(s.replace(old, "    bool userPrefEnabled = MotionPatches::s_motionPreferencesEnabled;", 1))
+          print("patched gta4_motion_patches.cpp: qualify s_motionPreferencesEnabled")
+          q = Path("src/thirdparty/imgui/backends/imgui_impl_sdl3.cpp")
+          t = q.read_text()
+          old2 = "    SDL_CaptureMouse((bd->MouseButtonsDown != 0) ? SDL_TRUE : SDL_FALSE);"
+          assert t.count(old2) == 1, "imgui SDL_TRUE anchor"
+          q.write_text(t.replace(old2, "    SDL_CaptureMouse((bd->MouseButtonsDown != 0) ? true : false);", 1))
+          print("patched imgui_impl_sdl3.cpp: SDL_TRUE/FALSE -> true/false")
+          PYEOF
+
       - name: Patch rpf_extractor Linux OpenSSL
         run: |
           set -euo pipefail

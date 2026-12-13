@@ -25,7 +25,7 @@ jobs:
             libxinerama-dev libxext-dev libxkbcommon-dev libxcb-render0-dev libxcb-shm0-dev libxss-dev \
             libwayland-dev wayland-protocols libdecor-0-dev \
             libasound2-dev libpulse-dev libdbus-1-dev libusb-1.0-0-dev \
-            libssl-dev libvulkan-dev nasm python3
+            libssl-dev libvulkan-dev nasm python3 spirv-tools
           clang --version | head -2
           cmake --version | head -1
           # Ensure ld.lld symlink exists for clang's -fuse-ld=lld.
@@ -542,6 +542,27 @@ jobs:
           PYEOF
           grep -n "openssl/evp\|EVP_aes_256_ecb" src/LibertyRecomp/install/rpf_extractor.cpp
           grep -n "OpenSSL::Crypto" src/LibertyRecomp/CMakeLists.txt
+
+      - name: Patch drop stale rexkernel link (SDK folds kernel into rexruntime)
+        run: |
+          set -euo pipefail
+          # SDK 0.7.5+ has no rexkernel library: src/kernel/CMakeLists.txt does
+          #   target_sources(rexruntime PRIVATE ${REXKERNEL_SOURCES})
+          # so the stale target_link_libraries(... rexkernel) fails the final
+          # link with: ld.lld: error: unable to find library -lrexkernel
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecompLib/CMakeLists.txt")
+          s = p.read_text()
+          if "rexkernel" not in s:
+              print("rexkernel already removed")
+          else:
+              s = s.replace("rexcore rexruntime rexkernel", "rexcore rexruntime")
+              s = s.replace(" rexkernel", "").replace("rexkernel ", "")
+              p.write_text(s)
+              print("dropped rexkernel from LibertyRecompLib link")
+          PYEOF
+          grep -n "target_link_libraries(LibertyRecompLib" src/LibertyRecompLib/CMakeLists.txt | head -3
 
       - name: Fetch submodules and vcpkg
         working-directory: src

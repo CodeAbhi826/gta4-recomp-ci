@@ -216,6 +216,21 @@ jobs:
         working-directory: src
         run: python3 tools/setup_repo.py
 
+      - name: Install newer DXC (bundled 1.8 crashes on Bink shaders)
+        run: |
+          set -euo pipefail
+          # Bundled dxc-bin DXC 1.8-dev segfaults compiling
+          # LibertyRecompLib/shader_overrides/bink/ps_bink.hlsl
+          # (SPIRV-Tools AggressiveDCE; upstream documents the crash).
+          # Replace with the official linux_dxc v1.8.2505 build.
+          mkdir -p /tmp/dxc-new
+          curl -sL -o /tmp/linux_dxc.tar.gz "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505/linux_dxc_2025_05_24.x86_64.tar.gz"
+          tar xzf /tmp/linux_dxc.tar.gz -C /tmp/dxc-new
+          D=src/tools/XenosRecomp/thirdparty/dxc-bin
+          install -m 0755 /tmp/dxc-new/bin/dxc "$D/bin/x64/dxc-linux"
+          install -m 0644 /tmp/dxc-new/lib/libdxcompiler.so /tmp/dxc-new/lib/libdxil.so "$D/lib/x64/"
+          LD_LIBRARY_PATH="$PWD/$D/lib/x64" "$D/bin/x64/dxc-linux" -help 2>&1 | head -3
+
       - name: Patch snappy AVX2 guard
         run: |
           set -euo pipefail

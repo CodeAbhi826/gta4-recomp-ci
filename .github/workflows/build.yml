@@ -69,22 +69,22 @@ jobs:
           from pathlib import Path
           p = Path("src/CMakeLists.txt")
           s = p.read_text()
-          old = """    # Target Sandy Bridge for all projects
-          add_compile_options(
-              -march=sandybridge
-          )"""
-          new = """    # Target Sandy Bridge for all projects (AVX1). Override for pre-AVX CPUs
-          # (e.g. -DLIBERTY_RECOMP_X86_MARCH=x86-64-v2 for SSE4.2-only hardware).
-          set(LIBERTY_RECOMP_X86_MARCH "sandybridge" CACHE STRING
-              "x86-64 -march used for every project (sandybridge = AVX1 required)")
-          message(STATUS "Target x86-64 -march: ${LIBERTY_RECOMP_X86_MARCH}")
-          add_compile_options(
-              -march=${LIBERTY_RECOMP_X86_MARCH}
-          )"""
-          assert s.count(old) == 1, "march anchor not found (upstream drift?)"
-          s = s.replace(old, new, 1)
-          p.write_text(s)
-          print("patched CMakeLists.txt: LIBERTY_RECOMP_X86_MARCH cache var")
+          if "LIBERTY_RECOMP_X86_MARCH" in s:
+              print("already patched")
+          else:
+              assert s.count("-march=sandybridge") >= 1, "march literal not found (upstream drift?)"
+              s = s.replace("-march=sandybridge", "-march=${LIBERTY_RECOMP_X86_MARCH}")
+              decl = 'set(LIBERTY_RECOMP_X86_MARCH "sandybridge" CACHE STRING "x86-64 -march used by all projects")\n'
+              lines = s.splitlines(True)
+              for i, l in enumerate(lines):
+                  if l.strip().startswith("cmake_minimum_required"):
+                      lines.insert(i + 1, decl)
+                      break
+              else:
+                  lines.insert(0, decl)
+              s = "".join(lines)
+              p.write_text(s)
+              print("patched CMakeLists.txt: -march=${LIBERTY_RECOMP_X86_MARCH}")
           PYEOF
           grep -n "LIBERTY_RECOMP_X86_MARCH" src/CMakeLists.txt | head -3
 

@@ -200,6 +200,15 @@ jobs:
           assert s.count(old) == 1, "ppc_context.h anchor"
           p.write_text(s.replace(old, new, 1))
           print("patched ppc_context.h: PPC compat shim")
+          # memory.h is reached via xdm.h/guest_thread.h without ppc_context.h
+          # first in several TUs; include the shim header directly.
+          m = Path("src/LibertyRecomp/kernel/memory.h")
+          ms = m.read_text()
+          mold = "#pragma once\n"
+          mnew = "#pragma once\n\n#include \"../cpu/ppc_context.h\"  // PPC_* compat shim (SDK 0.7.5) must precede PPC_MEMORY_SIZE/PPC_LOOKUP_FUNC use below\n"
+          assert ms.count(mold) == 1 and "ppc_context.h" not in ms, "memory.h anchor"
+          m.write_text(ms.replace(mold, mnew, 1))
+          print("patched memory.h: include ppc_context.h")
           PYEOF
           grep -n "PPC_LOOKUP_FUNC\|PPC_MEMORY_SIZE" src/LibertyRecomp/cpu/ppc_context.h | head -4
 

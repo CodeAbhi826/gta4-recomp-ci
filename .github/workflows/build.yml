@@ -228,12 +228,6 @@ jobs:
           assert s.count(old) == 1, "motion qualifier anchor"
           p.write_text(s.replace(old, "    bool userPrefEnabled = MotionPatches::s_motionPreferencesEnabled;", 1))
           print("patched gta4_motion_patches.cpp: qualify s_motionPreferencesEnabled")
-          q = Path("src/thirdparty/imgui/backends/imgui_impl_sdl3.cpp")
-          t = q.read_text()
-          old2 = "    SDL_CaptureMouse((bd->MouseButtonsDown != 0) ? SDL_TRUE : SDL_FALSE);"
-          assert t.count(old2) == 1, "imgui SDL_TRUE anchor"
-          q.write_text(t.replace(old2, "    SDL_CaptureMouse((bd->MouseButtonsDown != 0) ? true : false);", 1))
-          print("patched imgui_impl_sdl3.cpp: SDL_TRUE/FALSE -> true/false")
           PYEOF
 
       - name: Patch SDK 0.7.5 drift (stubs/memory/fps/video/main/multiplayer)
@@ -587,6 +581,16 @@ jobs:
           print("patched snappy.cc: AVX -> AVX2 guard")
           PYEOF
           grep -n "__AVX2__" src/glue/rexglue-sdk-main/thirdparty/snappy/snappy.cc | head -5
+          # imgui is a submodule -> patch SDL_TRUE only AFTER submodules are fetched.
+          python3 - <<'PYEOF2'
+          from pathlib import Path
+          q = Path("src/thirdparty/imgui/backends/imgui_impl_sdl3.cpp")
+          t = q.read_text()
+          old2 = "    SDL_CaptureMouse((bd->MouseButtonsDown != 0) ? SDL_TRUE : SDL_FALSE);"
+          assert t.count(old2) == 1, "imgui SDL_TRUE anchor"
+          q.write_text(t.replace(old2, "    SDL_CaptureMouse((bd->MouseButtonsDown != 0) ? true : false);", 1))
+          print("patched imgui_impl_sdl3.cpp: SDL_TRUE/FALSE -> true/false")
+          PYEOF2
 
       - name: Configure
         working-directory: src

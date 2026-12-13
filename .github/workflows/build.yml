@@ -25,7 +25,7 @@ jobs:
             libxinerama-dev libxext-dev libxkbcommon-dev libxcb-render0-dev libxcb-shm0-dev libxss-dev \
             libwayland-dev wayland-protocols libdecor-0-dev \
             libasound2-dev libpulse-dev libdbus-1-dev libusb-1.0-0-dev \
-            libssl-dev libvulkan-dev nasm python3 spirv-tools
+            libssl-dev libvulkan-dev nasm python3 spirv-tools glslang-tools
           clang --version | head -2
           cmake --version | head -1
           # Ensure ld.lld symlink exists for clang's -fuse-ld=lld.
@@ -563,6 +563,42 @@ jobs:
               print("dropped rexkernel from LibertyRecompLib link")
           PYEOF
           grep -n "target_link_libraries(LibertyRecompLib" src/LibertyRecompLib/CMakeLists.txt | head -3
+
+      - name: Patch Linux os::logger::Init/Shutdown (missing in os/linux/logger_linux.cpp)
+        run: |
+          set -euo pipefail
+          # Other platforms (macos/android/ps4/switch/ios) define os::logger::Init();
+          # the Linux TU only defines the Platform*Sinks hooks, so main.cpp's
+          # os::logger::Init() call fails the final link:
+          #   ld.lld: error: undefined symbol: os::logger::Init()
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/os/linux/logger_linux.cpp")
+          s = p.read_text()
+          if "os::logger::Init()" in s:
+              print("logger Init already present")
+          else:
+              s += (
+                  "\nvoid os::logger::Init()\n"
+                  "{\n"
+                  "    if (!rex::diagnostics::IsEnabled(\n"
+                  "            rex::diagnostics::Category::kLogging)) return;\n"
+                  "    rex::LogConfig cfg;\n"
+                  "    cfg.log_to_console = false;      // PlatformInitSinks adds the console sink.\n"
+                  "    cfg.default_level  = spdlog::level::trace;\n"
+                  "    cfg.flush_level    = spdlog::level::trace;\n"
+                  "    rex::InitLogging(cfg);\n"
+                  "    PlatformInitSinks();\n"
+                  "}\n\n"
+                  "void os::logger::Shutdown()\n"
+                  "{\n"
+                  "    PlatformShutdownSinks();\n"
+                  "}\n"
+              )
+              p.write_text(s)
+              print("added os::logger::Init/Shutdown to os/linux/logger_linux.cpp")
+          PYEOF
+          grep -n "os::logger::Init" src/LibertyRecomp/os/linux/logger_linux.cpp | head
 
       - name: Fetch submodules and vcpkg
         working-directory: src

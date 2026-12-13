@@ -478,6 +478,23 @@ jobs:
           print("ROUND-4 DONE")
           PYEOF
 
+      - name: Patch main.cpp Linux dlfcn include (Dl_info)
+        run: |
+          set -euo pipefail
+          # main.cpp crash handler uses Dl_info/dladdr under
+          # #if !defined(_WIN32), but <dlfcn.h> was only included in the
+          # Apple/Android branches - Linux relied on transitive includes
+          # that SDK 0.7.5 no longer provides. Include it with <signal.h>.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/main.cpp")
+          s = p.read_text()
+          old = "#ifndef _WIN32\n#include <signal.h>\n#endif"
+          new = "#ifndef _WIN32\n#include <signal.h>\n#include <dlfcn.h>  // Dl_info/dladdr in crash handler (Linux branch never included it)\n#endif"
+          assert s.count(old) >= 1, "dlfcn anchor"
+          p.write_text(s.replace(old, new, 1))
+          print("patched main.cpp: <dlfcn.h> in non-Windows block")
+          PYEOF
       - name: Patch rpf_extractor Linux OpenSSL
         run: |
           set -euo pipefail

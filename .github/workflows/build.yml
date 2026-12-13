@@ -600,6 +600,28 @@ jobs:
           PYEOF
           grep -n "os::logger::Init" src/LibertyRecomp/os/linux/logger_linux.cpp | head
 
+      - name: Neutralize AVX requirement (x86-64-v2 SSE4.2 build)
+        run: |
+          set -euo pipefail
+          # main.cpp has a constructor that _Exit(1)s when CPUID reports no AVX.
+          # CI builds with -march=x86-64-v2 (SSE4.2, no AVX); the only AVX in the
+          # binary is runtime-dispatched OpenSSL/SDL3, so allow running without AVX.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/main.cpp")
+          s = p.read_text()
+          old = ('        DIAG_EMIT("[EXIT-TRACE] main.cpp:318 calling _Exit\\n");\n'
+                 '        std::_Exit(1);')
+          if "x86-64-v2 build: AVX not required" in s:
+              print("AVX exit already neutralized")
+          else:
+              assert s.count(old) == 1, "AVX _Exit anchor not found"
+              s = s.replace(old, "        /* x86-64-v2 build: AVX not required (CI march patch). */", 1)
+              p.write_text(s)
+              print("neutralized AVX _Exit(1) in main.cpp constructor")
+          PYEOF
+          grep -n "x86-64-v2 build: AVX not required" src/LibertyRecomp/main.cpp | head
+
       - name: Fetch submodules and vcpkg
         working-directory: src
         run: python3 tools/setup_repo.py
@@ -738,6 +760,8 @@ jobs:
           # Copy the actual LibertyRecomp executable(s)
           find src/out/build/linux-release -type f -perm -u+x -size +1M -name "LibertyRecomp" -exec cp -v {} out/ \; || true
           find src/out/build/linux-release -type f -perm -u+x -size +1M -name "liberty" -exec cp -v {} out/ \; || true
+          # Shared runtime the exe links (librexruntime.so) + GPU modules.
+          cp -v src/glue/rexglue-sdk-main/out/linux-amd64/*.so out/ || true
           ls -la out
 
       - uses: actions/upload-artifact@v4

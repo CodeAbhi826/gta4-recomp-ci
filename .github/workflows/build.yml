@@ -420,6 +420,64 @@ jobs:
           print("ALL ROUND-3 PATCHES DONE")
           PYEOF
 
+      - name: Patch SDK drift residuals (PCH _GNU_SOURCE, FLAGS, water store)
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          SRC = Path("src")
+
+          def patch(path, pairs, label):
+              p = SRC / path
+              s = p.read_text()
+              for old, new in pairs:
+                  if new in s and old not in s:
+                      print(f"{label}: already applied, skipping")
+                      continue
+                  assert s.count(old) >= 1, f"{label}: anchor not found: {old[:60]!r}"
+                  s = s.replace(old, new)
+              p.write_text(s)
+              print(f"{label}: patched")
+
+          # stdafx.h is the PCH source: _GNU_SOURCE must be defined there, before any
+          # glibc header, or features.h (already processed into the PCH) hides Dl_info.
+          patch("LibertyRecomp/stdafx.h", [
+              ("#pragma once\n\n#define NOMINMAX",
+               "#pragma once\n\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1  // Dl_info/dladdr (main.cpp crash handler); must precede glibc headers in PCH\n#endif\n\n#define NOMINMAX"),
+          ], "stdafx.h _GNU_SOURCE")
+
+          # main.cpp: FLAGS rename missed in round 3 (skip-logic collision with the
+          # include comment); also remove duplicated define/include lines.
+          patch("LibertyRecomp/main.cpp", [
+              ("FLAGS_rexcrt_heap_size_mb", "REXCVAR_GET(rexcrt_heap_size_mb)"),
+              ("""#ifndef _GNU_SOURCE
+          #define _GNU_SOURCE 1  // Dl_info/dladdr in the crash handler below
+          #endif
+          #ifndef _GNU_SOURCE
+          #define _GNU_SOURCE 1  // Dl_info/dladdr in the crash handler below
+          #endif
+          """,
+               """#ifndef _GNU_SOURCE
+          #define _GNU_SOURCE 1  // Dl_info/dladdr in the crash handler below
+          #endif
+          """),
+              ("""#include <rex/kernel/crt/heap.h>  // REXCVAR_GET(rexcrt_heap_size_mb)
+          #include <rex/kernel/crt/heap.h>  // REXCVAR_GET(rexcrt_heap_size_mb)
+          """,
+               """#include <rex/kernel/crt/heap.h>  // REXCVAR_GET(rexcrt_heap_size_mb)
+          """),
+          ], "main.cpp FLAGS + dedup")
+
+          patch("LibertyRecomp/patches/gta4_fps_water_particle_fix.cpp", [
+              ("""    PPC_STORE_U32(kRawFrameCounterAddress,
+                            gSplashFrameOverride.originalFrame);""",
+               """    StoreGuestU32Host(kRawFrameCounterAddress,
+                                gSplashFrameOverride.originalFrame);"""),
+          ], "water_particle store site 74")
+          print("ROUND-4 DONE")
+          PYEOF
+
       - name: Patch rpf_extractor Linux OpenSSL
         run: |
           set -euo pipefail

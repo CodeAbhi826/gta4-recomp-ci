@@ -109,6 +109,25 @@ jobs:
           sed -n '36,45p' src/glue/rexglue-sdk-main/src/kernel/crt/heap.cpp
           grep -n "o1heapReallocate(segment" src/glue/rexglue-sdk-main/src/kernel/crt/heap.cpp && exit 1 || echo "o1heapReallocate call removed OK"
 
+      - name: Patch command_parser.h missing cstdint
+        run: |
+          set -euo pipefail
+          # command_parser.h uses uint32_t/uint8_t (lines 23,88,91,94,97,100)
+          # without including <cstdint>; sibling headers debugger.h and
+          # debug_state.h do include it. clang/libstdc++ no longer provides
+          # these transitively here.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/tools/liberty_debugger/command_parser.h")
+          s = p.read_text()
+          old = "#include <functional>"
+          assert old in s and "<cstdint>" not in s, "command_parser.h pattern drift"
+          s = s.replace(old, "#include <cstdint>\n#include <functional>", 1)
+          p.write_text(s)
+          print("patched command_parser.h: added <cstdint>")
+          PYEOF
+          head -8 src/tools/liberty_debugger/command_parser.h
+
       - name: Fetch submodules and vcpkg
         working-directory: src
         run: python3 tools/setup_repo.py

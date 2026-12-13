@@ -17,39 +17,312 @@ jobs:
 
       - name: System packages
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ninja-build clang lld build-essential pkg-config curl zip unzip \
-            autoconf automake libtool libgtk-3-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev \
-            libxinerama-dev libxext-dev libxkbcommon-dev libwayland-dev wayland-protocols \
-            libdecor-0-dev libasound2-dev libpulse-dev libdbus-1-dev libusb-1.0-0-dev \
+          sudo apt-get install -y ninja-build clang lld lld-15 lld-18 build-essential pkg-config curl zip unzip \
+            autoconf automake libtool libgtk-3-dev \
+            libx11-dev libx11-xcb-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxinerama-dev libxext-dev libxkbcommon-dev libxcb-render0-dev libxcb-shm0-dev libxss-dev \
+            libwayland-dev wayland-protocols libdecor-0-dev \
+            libasound2-dev libpulse-dev libdbus-1-dev libusb-1.0-0-dev \
             libssl-dev libvulkan-dev nasm python3
           clang --version | head -2
           cmake --version | head -1
+          # Ensure ld.lld symlink exists for clang's -fuse-ld=lld.
+          # System clang on ubuntu-24.04 is 18.1.3, so ld.lld must be LD.LLD-18
+          # (object files carry LLVM 18 attributes that ld.lld-15 cannot read).
+          if [ -f /usr/bin/ld.lld-18 ]; then sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld;
+          elif [ -f /usr/bin/ld.lld-15 ]; then sudo ln -sf /usr/bin/ld.lld-15 /usr/bin/ld.lld;
+          elif [ -f /usr/bin/ld.lld ]; then echo "ld.lld already present";
+          else echo "ERROR: no ld.lld found" && exit 1; fi
+          ld.lld --version | head -1
+
+      - name: Cache vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            src/thirdparty/vcpkg/packages
+            src/thirdparty/vcpkg/installed
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('src/thirdparty/vcpkg/vcpkg.json', 'src/thirdparty/vcpkg/ports/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
+
+      - name: Cache cmake build dir
+        uses: actions/cache@v4
+        with:
+          path: src/out/build/linux-release
+          key: cmake-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            cmake-${{ runner.os }}-
 
       - name: Clone LibertyRecomp
         run: git clone --depth 1 https://github.com/OZORDI/LibertyRecomp.git src
+
+      - name: Patch x86 march to cache var (x86-64-v2)
+        run: |
+          set -euo pipefail
+          # Upstream hardcodes -march=sandybridge (AVX1) in the top-level
+          # CMakeLists.txt. Target CPU (Celeron N4000) quirks: no AVX at
+          # all, SSE4.2 only. Replace with the LIBERTY_RECOMP_X86_MARCH
+          # cache var and pass x86-64-v2 at configure time.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/CMakeLists.txt")
+          s = p.read_text()
+          old = """    # Target Sandy Bridge for all projects
+          add_compile_options(
+              -march=sandybridge
+          )"""
+          new = """    # Target Sandy Bridge for all projects (AVX1). Override for pre-AVX CPUs
+          # (e.g. -DLIBERTY_RECOMP_X86_MARCH=x86-64-v2 for SSE4.2-only hardware).
+          set(LIBERTY_RECOMP_X86_MARCH "sandybridge" CACHE STRING
+              "x86-64 -march used for every project (sandybridge = AVX1 required)")
+          message(STATUS "Target x86-64 -march: ${LIBERTY_RECOMP_X86_MARCH}")
+          add_compile_options(
+              -march=${LIBERTY_RECOMP_X86_MARCH}
+          )"""
+          assert s.count(old) == 1, "march anchor not found (upstream drift?)"
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+          print("patched CMakeLists.txt: LIBERTY_RECOMP_X86_MARCH cache var")
+          PYEOF
+          grep -n "LIBERTY_RECOMP_X86_MARCH" src/CMakeLists.txt | head -3
+
+      - name: Patch heap.cpp for top-level o1heap v2
+        run: |
+          set -euo pipefail
+          # Root cause: top-level src/thirdparty/o1heap is v2
+          # (O1HEAP_ALIGNMENT=sizeof(void*)*4=32, no o1heapReallocate) and its
+          # CMake target wins over glue's nested v3 copy (guarded by
+          # if(NOT TARGET o1heap)), so rexruntime links v2. heap.cpp was
+          # written against v3 (16-byte SizeHeader, o1heapReallocate).
+          # Patch heap.cpp to the v2 ABI actually linked: widen SizeHeader
+          # to 32 bytes and emulate o1heapReallocate (shrink in place,
+          # else o1heapAllocate+copy+free; existing !new_ptr fallback still
+          # handles cross-segment growth).
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/glue/rexglue-sdk-main/src/kernel/crt/heap.cpp")
+          s = p.read_text()
+          old_struct = """struct SizeHeader {
+            uint64_t requested_size;
+            uint64_t reserved;  // padding to O1HEAP_ALIGNMENT
+          };"""
+          new_struct = """struct SizeHeader {
+            uint64_t requested_size;
+            uint64_t reserved;
+            uint64_t reserved2;
+            uint64_t reserved3;
+          };"""
+          assert old_struct in s, "SizeHeader pattern not found (upstream drift?)"
+          s = s.replace(old_struct, new_struct, 1)
+          old_zero = "    hdr->reserved = 0;"
+          assert old_zero in s, "hdr->reserved zeroing not found"
+          s = s.replace(old_zero, "    hdr->reserved = 0;\n    hdr->reserved2 = 0;\n    hdr->reserved3 = 0;", 1)
+          old_realloc = "  void* new_ptr = o1heapReallocate(segment->heap, real_host, new_size + kHeaderSize);"
+          new_realloc = """  void* new_ptr = nullptr;
+              if (new_size <= old_size) {
+                new_ptr = real_host;
+              } else {
+                new_ptr = o1heapAllocate(segment->heap, new_size + kHeaderSize);
+                if (new_ptr) {
+                  std::memcpy(static_cast<uint8_t*>(new_ptr) + kHeaderSize,
+                              static_cast<uint8_t*>(real_host) + kHeaderSize, old_size);
+                  o1heapFree(segment->heap, real_host);
+                }
+              }"""
+          assert old_realloc in s, "o1heapReallocate call not found (upstream drift?)"
+          s = s.replace(old_realloc, new_realloc, 1)
+          p.write_text(s)
+          print("patched heap.cpp for o1heap v2")
+          PYEOF
+          sed -n '36,45p' src/glue/rexglue-sdk-main/src/kernel/crt/heap.cpp
+          grep -n "o1heapReallocate(segment" src/glue/rexglue-sdk-main/src/kernel/crt/heap.cpp && exit 1 || echo "o1heapReallocate call removed OK"
+
+      - name: Patch command_parser.h missing cstdint
+        run: |
+          set -euo pipefail
+          # command_parser.h uses uint32_t/uint8_t (lines 23,88,91,94,97,100)
+          # without including <cstdint>; sibling headers debugger.h and
+          # debug_state.h do include it. clang/libstdc++ no longer provides
+          # these transitively here.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/tools/liberty_debugger/command_parser.h")
+          s = p.read_text()
+          old = "#include <functional>"
+          assert old in s and "<cstdint>" not in s, "command_parser.h pattern drift"
+          s = s.replace(old, "#include <cstdint>\n#include <functional>", 1)
+          p.write_text(s)
+          print("patched command_parser.h: added <cstdint>")
+          PYEOF
+          head -8 src/tools/liberty_debugger/command_parser.h
+
+      - name: Patch rpf_extractor Linux OpenSSL
+        run: |
+          set -euo pipefail
+          # rpf_extractor.cpp #else (Linux) branch included macOS
+          # CommonCrypto and called CCCrypt. Implement the same AES-256-ECB
+          # x16 decrypt with OpenSSL EVP on Linux, and link OpenSSL::Crypto.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/install/rpf_extractor.cpp")
+          s = p.read_text()
+          old_inc = "#include <CommonCrypto/CommonCrypto.h>\n#endif\n\nnamespace RpfExtractor"
+          assert s.count(old_inc) == 1, "rpf include anchor"
+          s = s.replace(old_inc, "#include <openssl/evp.h>\n#endif\n\nnamespace RpfExtractor", 1)
+          old_else = "#else\n        // macOS/iOS CommonCrypto"
+          assert s.count(old_else) == 1, "rpf decrypt else anchor"
+          s = s.replace(old_else, "#elif defined(__APPLE__)\n        // macOS/iOS CommonCrypto", 1)
+          old_end = "        return true;\n#endif\n    }"
+          assert s.count(old_end) == 1, "rpf decrypt end anchor"
+          linux = "\n".join([
+              "        return true;",
+              "#else",
+              "        // Linux: OpenSSL EVP AES-256-ECB, decrypt 16 times like SparkIV",
+              "        for (int round = 0; round < 16; round++) {",
+              "            EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();",
+              "            if (!ctx) return false;",
+              "            bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_ecb(), nullptr, key.data(), nullptr) == 1;",
+              "            std::vector<uint8_t> out(dataLen + EVP_MAX_BLOCK_LENGTH);",
+              "            int outLen = 0;",
+              "            if (ok) ok = EVP_CIPHER_CTX_set_padding(ctx, 0) == 1;",
+              "            if (ok) ok = EVP_DecryptUpdate(ctx, out.data(), &outLen, data.data(), (int)dataLen) == 1;",
+              "            if (ok) { int finalLen = 0; ok = EVP_DecryptFinal_ex(ctx, out.data() + outLen, &finalLen) == 1; }",
+              "            EVP_CIPHER_CTX_free(ctx);",
+              "            if (!ok) return false;",
+              "            std::memcpy(data.data(), out.data(), dataLen);",
+              "        }",
+              "        return true;",
+              "#endif",
+              "    }",
+          ])
+          s = s.replace(old_end, linux, 1)
+          p.write_text(s)
+          print("patched rpf_extractor.cpp: Linux OpenSSL EVP branch")
+          c = Path("src/LibertyRecomp/CMakeLists.txt")
+          cs = c.read_text()
+          old_cmake = "    liberty_debugger\n)\n\n# SDL3"
+          assert cs.count(old_cmake) == 1, "LibertyRecomp CMake anchor"
+          new_cmake = "    liberty_debugger\n)\n\n# Linux RPF AES uses OpenSSL EVP (rpf_extractor.cpp)\nif (CMAKE_SYSTEM_NAME STREQUAL \"Linux\")\n    find_package(OpenSSL REQUIRED)\n    target_link_libraries(LibertyRecomp PRIVATE OpenSSL::Crypto)\nendif()\n\n# SDL3"
+          cs = cs.replace(old_cmake, new_cmake, 1)
+          c.write_text(cs)
+          print("patched LibertyRecomp/CMakeLists.txt: link OpenSSL::Crypto on Linux")
+          PYEOF
+          grep -n "openssl/evp\|EVP_aes_256_ecb" src/LibertyRecomp/install/rpf_extractor.cpp
+          grep -n "OpenSSL::Crypto" src/LibertyRecomp/CMakeLists.txt
 
       - name: Fetch submodules and vcpkg
         working-directory: src
         run: python3 tools/setup_repo.py
 
+      - name: Patch snappy AVX2 guard
+        run: |
+          set -euo pipefail
+          # NOTE: must run after Fetch submodules - snappy is a submodule
+          # (glue/rexglue-sdk-main/thirdparty/snappy), absent after clone.
+          # snappy.cc MemCopy64 guards _mm256_lddqu_si256/__m256i (AVX2
+          # intrinsics) with __AVX__ only; build uses -march=sandybridge
+          # (AVX without AVX2), so __m256i is unknown. Guard on __AVX2__.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/glue/rexglue-sdk-main/thirdparty/snappy/snappy.cc")
+          s = p.read_text()
+          old = "#if defined(__x86_64__) && defined(__AVX__)"
+          assert s.count(old) == 1, "snappy AVX guard anchor"
+          s = s.replace(old, "#if defined(__x86_64__) && defined(__AVX2__)", 1)
+          p.write_text(s)
+          print("patched snappy.cc: AVX -> AVX2 guard")
+          PYEOF
+          grep -n "__AVX2__" src/glue/rexglue-sdk-main/thirdparty/snappy/snappy.cc | head -5
+
       - name: Configure
         working-directory: src
-        run: cmake --preset linux-release 2>&1 | tail -60
+        run: |
+          set -euo pipefail
+          # CMake 3.28+ (ubuntu-24.04) removed FindPythonInterp.cmake, which
+          # glslang/spirv-tools require via find_package(PythonInterp 3 REQUIRED).
+          # Provide a shim module so they resolve (the error explicitly asks for
+          # FindPythonInterp.cmake in CMAKE_MODULE_PATH).
+          mkdir -p cmake-modules
+          cat > cmake-modules/FindPythonInterp.cmake <<'PYEOF'
+          # Shim: FindPythonInterp.cmake (removed from CMake 3.19+; spirv-tools requires it).
+          find_program(PythonInterp_EXECUTABLE NAMES python3 python)
+          if(PythonInterp_EXECUTABLE)
+          execute_process(
+          COMMAND ${PythonInterp_EXECUTABLE} -c "import sys; print('.'.join(sys.version.split('.')[:2]))"
+          OUTPUT_VARIABLE PythonInterp_VERSION
+          OUTPUT_STRIP_TRAILING_WHITESPACE
+          ERROR_QUIET
+          )
+          include(FindPackageHandleStandardArgs)
+          find_package_handle_standard_args(PythonInterp
+          FOUND_VAR PythonInterp_FOUND
+          REQUIRED_VARS PythonInterp_EXECUTABLE
+          VERSION_VAR PythonInterp_VERSION)
+          set(PYTHONINTERP_FOUND ${PythonInterp_FOUND})
+          set(PythonInterp_VERSION_STRING ${PythonInterp_VERSION})
+          else()
+          set(PythonInterp_FOUND FALSE)
+          endif()
+          mark_as_advanced(PythonInterp_EXECUTABLE PythonInterp_VERSION)
+          PYEOF
+          export VCPKG_ROOT="$PWD/thirdparty/vcpkg"
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+          # Replicates the "linux-release" preset from CMakePresets.json, plus
+          # CMAKE_MODULE_PATH so the FindPythonInterp.cmake shim is discovered.
+          # rexglue-sdk-main uses std::expected (C++23), so bump the standard.
+          cmake -S . -B out/build/linux-release \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=23 \
+            -DLIBERTY_RECOMP_X86_MARCH=x86-64-v2 \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_CXX_FLAGS="-D__cpp_lib_expected=202202L" \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=TRUE \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/thirdparty/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=x64-linux \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$PWD/toolchains/linux-clang.cmake" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_MODULE_PATH="$PWD/cmake-modules"
 
       - name: Build
         working-directory: src
-        run: cmake --build --preset linux-release -j 3 2>&1 | tail -150
+        run: |
+          set -uo pipefail
+          set +e
+          # -k 0: keep building after failures so one run collects ALL
+          # compile errors instead of stopping at the first (source-level
+          # missing-include errors are independent per TU).
+          # NOTE: GHA invokes bash -e; "set -uo pipefail" does not clear -e,
+          # so set +e is required or the script dies at the cmake line.
+          rc=0
+          cmake --build --preset linux-release -j 3 -- -k 0 >../build.log 2>&1 || rc=$?
+          echo "=== build errors (grep) ==="
+          grep -E "error:|FAILED:" ../build.log | head -300 || true
+          echo "=== build log tail ==="
+          tail -200 ../build.log
+          exit $rc
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Collect binaries
-        if: always()
         run: |
+          set -euo pipefail
           mkdir -p out
-          find src -type f -perm -u+x -size +1M -exec cp -v {} out/ \; || true
+          # Copy the actual LibertyRecomp executable(s)
+          find src/out/build/linux-release -type f -perm -u+x -size +1M -name "LibertyRecomp" -exec cp -v {} out/ \; || true
+          find src/out/build/linux-release -type f -perm -u+x -size +1M -name "liberty" -exec cp -v {} out/ \; || true
           ls -la out
 
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: liberty-bins
           path: out

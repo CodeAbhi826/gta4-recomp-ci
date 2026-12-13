@@ -236,6 +236,167 @@ jobs:
           print("patched imgui_impl_sdl3.cpp: SDL_TRUE/FALSE -> true/false")
           PYEOF
 
+      - name: Patch SDK 0.7.5 drift in stubs/memory/fps/video
+        run: |
+          set -euo pipefail
+          # ppc_missing_stubs.cpp never included the shim header;
+          # memory.cpp used removed Memory::GetFunction (diag only);
+          # fps/video host helpers used PPC_LOAD/STORE (which expand via a
+          # `base` parameter) outside PPC_FUNC_HOOK bodies - route them
+          # through g_memory.base with identical bswap semantics
+          # (REX_LOAD_U32 gta4_init.h:117, REX_PHYS_HOST_OFFSET=0 on Linux).
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          SRC = Path("src")
+          HELPERS = """
+          static inline uint32_t LoadGuestU32Host(uint32_t addr)
+          {
+              return __builtin_bswap32(*(volatile uint32_t*)(g_memory.base + addr));
+          }
+          static inline uint16_t LoadGuestU16Host(uint32_t addr)
+          {
+              return __builtin_bswap16(*(volatile uint16_t*)(g_memory.base + addr));
+          }
+          static inline void StoreGuestU32Host(uint32_t addr, uint32_t value)
+          {
+              *(volatile uint32_t*)(g_memory.base + addr) = __builtin_bswap32(value);
+          }
+          """
+          def patch(path, pairs, label):
+              p = SRC / path
+              s = p.read_text()
+              for old, new in pairs:
+                  if new in s:
+                      continue
+                  assert s.count(old) == 1, f"{label}: anchor count={s.count(old)}"
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+              print(f"{label}: patched")
+          patch("LibertyRecomp/cpu/ppc_missing_stubs.cpp", [
+              ('#include <rex/ppc/context.h>',
+               '#include <rex/ppc/context.h>\n#include "ppc_context.h"  // PPC_FUNC_IMPL shim (SDK 0.7.5)'),
+          ], "ppc_missing_stubs.cpp include")
+          patch("LibertyRecomp/kernel/memory.cpp", [
+              ("(void*)rex_memory_->GetFunction(0x82A692C8)",
+               "(void*)PPC_LOOKUP_FUNC(base, 0x82A692C8)"),
+          ], "memory.cpp GetFunction diag")
+          patch("LibertyRecomp/patches/gta4_fps_drunk_steering_fix.cpp", [
+              ("#include <kernel/function.h>", "#include <kernel/function.h>\n" + HELPERS),
+              ("originalBits_(PPC_LOAD_U32(address_))", "originalBits_(LoadGuestU32Host(address_))"),
+              ("PPC_STORE_U32(address_, std::bit_cast<std::uint32_t>(", "StoreGuestU32Host(address_, std::bit_cast<std::uint32_t>("),
+              ("PPC_STORE_U32(address_, originalBits_);", "StoreGuestU32Host(address_, originalBits_);"),
+          ], "gta4_fps_drunk_steering_fix.cpp")
+          patch("LibertyRecomp/patches/gta4_fps_helicopter_fix.cpp", [
+              ("#include <kernel/function.h>", "#include <kernel/function.h>\n" + HELPERS),
+              ("PPC_LOAD_U16(ctx.r3.u32 + kVehicleModelIndexOffset)", "LoadGuestU16Host(ctx.r3.u32 + kVehicleModelIndexOffset)"),
+          ], "gta4_fps_helicopter_fix.cpp")
+          patch("LibertyRecomp/patches/gta4_fps_water_particle_fix.cpp", [
+              ("#include <kernel/function.h>", "#include <kernel/function.h>\n" + HELPERS),
+              ("PPC_LOAD_U32(kGameplayTimeStepAddress)", "LoadGuestU32Host(kGameplayTimeStepAddress)"),
+              ("PPC_LOAD_U16(ctx.r31.u32 + 0x2C)", "LoadGuestU16Host(ctx.r31.u32 + 0x2C)"),
+              ("PPC_STORE_U32(kRawFrameCounterAddress, adjustedFrame);", "StoreGuestU32Host(kRawFrameCounterAddress, adjustedFrame);"),
+              ("PPC_STORE_U32(kRawFrameCounterAddress,", "StoreGuestU32Host(kRawFrameCounterAddress,"),
+          ], "gta4_fps_water_particle_fix.cpp")
+          patch("LibertyRecomp/gpu/video.cpp", [
+              ("static void RetireNativeBoundResource(uint32_t deviceAddr, uint32_t resourceAddr)",
+               HELPERS + "\nstatic void RetireNativeBoundResource(uint32_t deviceAddr, uint32_t resourceAddr)"),
+              ("PPC_LOAD_U32(deviceAddr + kLiveResourceFenceOffset)", "LoadGuestU32Host(deviceAddr + kLiveResourceFenceOffset)"),
+              ("PPC_STORE_U32(resourceAddr + kResourceFenceOffset, liveFence);", "StoreGuestU32Host(resourceAddr + kResourceFenceOffset, liveFence);"),
+          ], "gpu/video.cpp RetireNativeBoundResource")
+          PYEOF
+
+      - name: Patch SDK 0.7.5 drift in main.cpp + community_multiplayer
+        run: |
+          set -euo pipefail
+          # Runtime::Setup now takes (PPCImageInfo, RuntimeConfig)
+          # (rex/runtime.h:172; PPCImageConfig from gta4_init.h);
+          # gflags FLAGS_rexcrt_heap_size_mb -> REXCVAR_GET (rex/cvar.h,
+          # rex/kernel/crt/heap.h:18); FunctionDispatcher::HasFunctionTable
+          # -> HasAnyFunctionTable (function_dispatcher.h:80); Dl_info needs
+          # _GNU_SOURCE before <dlfcn.h>; ISessionDirectory::Search gained
+          # procedure_index (SDK itself ignores it) and Migrate now returns
+          # std::optional<SessionRecord> (live_compatibility.h:667,702;
+          # InMemorySessionDirectory::Migrate returns the migrated record).
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          def patch(path, pairs, label, replace_all=()):
+              p = Path(path)
+              s = p.read_text()
+              for old, new in pairs:
+                  if new in s:
+                      continue
+                  assert s.count(old) >= 1, f"{label}: anchor missing"
+                  s = s.replace(old, new, 1)
+              for old, new in replace_all:
+                  s = s.replace(old, new)
+              p.write_text(s)
+              print(f"{label}: patched")
+          patch("src/LibertyRecomp/main.cpp", [
+              ("#include <cstdio>\n#include <algorithm>",
+               "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1  // Dl_info/dladdr in the crash handler below\n#endif\n#include <cstdio>\n#include <algorithm>"),
+              ("            return CLI::ExitCodes::ValidationError;",
+               "            return static_cast<int>(CLI::ExitCodes::ValidationError);"),
+              ("#include <kernel/heap.h>",
+               "#include <kernel/heap.h>\n#include <rex/kernel/crt/heap.h>  // REXCVAR_GET(rexcrt_heap_size_mb)"),
+              ("""        uint32_t rt_status = s_rexRuntime->Setup(
+              static_cast<uint32_t>(PPC_CODE_BASE),
+              static_cast<uint32_t>(PPC_CODE_SIZE),
+              static_cast<uint32_t>(PPC_IMAGE_BASE),
+              static_cast<uint32_t>(PPC_IMAGE_SIZE),
+              PPCFuncMappings,
+              std::move(rexConfig));""",
+               "        uint32_t rt_status = s_rexRuntime->Setup(PPCImageConfig, std::move(rexConfig));"),
+              ("FLAGS_rexcrt_heap_size_mb", "REXCVAR_GET(rexcrt_heap_size_mb)"),
+          ], "main.cpp SDK drift", replace_all=[("HasFunctionTable()", "HasAnyFunctionTable()")])
+          patch("src/LibertyRecomp/network/community_multiplayer.cpp", [
+              ("""  std::vector<SessionRecord> Search(uint32_t title_id, uint32_t media_id,
+                                      uint32_t title_version,
+                                      uint32_t protocol_version,
+                                      std::span<const SessionContext> contexts,""",
+               """  std::vector<SessionRecord> Search(uint32_t title_id, uint32_t media_id,
+                                      uint32_t title_version,
+                                      uint32_t protocol_version,
+                                      uint32_t procedure_index,
+                                      std::span<const SessionContext> contexts,"""),
+              ("  bool Migrate(uint64_t session_id, const SessionRecord &replacement) override;",
+               "  std::optional<SessionRecord> Migrate(uint64_t session_id,\n                                       const SessionRecord &replacement) override;"),
+              ("""std::vector<SessionRecord> CommunityMultiplayerBackend::Search(
+      uint32_t title_id, uint32_t media_id, uint32_t title_version,
+      uint32_t protocol_version, std::span<const SessionContext> contexts,""",
+               """std::vector<SessionRecord> CommunityMultiplayerBackend::Search(
+      uint32_t title_id, uint32_t media_id, uint32_t title_version,
+      uint32_t protocol_version, uint32_t /*procedure_index*/,
+      std::span<const SessionContext> contexts,"""),
+              ("""bool CommunityMultiplayerBackend::Migrate(uint64_t session_id,
+                                            const SessionRecord &replacement) {""",
+               """std::optional<SessionRecord> CommunityMultiplayerBackend::Migrate(
+      uint64_t session_id, const SessionRecord &replacement) {"""),
+              ("""  if (!RequestSession("POST",
+                        fmt::format("/v1/sessions/{:016x}/migrate", session_id),
+                        &request, &updated)) {
+      return false;
+    }
+    std::lock_guard lock(session_mutex_);
+    hosted_sessions_.erase(session_id);
+    if (updated.host_xuid == identity_.xuid) {
+      hosted_sessions_[updated.session_id] = std::move(updated);
+    }
+    return true;""",
+               """  if (!RequestSession("POST",
+                        fmt::format("/v1/sessions/{:016x}/migrate", session_id),
+                        &request, &updated)) {
+      return std::nullopt;
+    }
+    std::lock_guard lock(session_mutex_);
+    hosted_sessions_.erase(session_id);
+    SessionRecord result = updated;
+    if (updated.host_xuid == identity_.xuid) {
+      hosted_sessions_[updated.session_id] = std::move(updated);
+    }
+    return result;"""),
+          ], "community_multiplayer.cpp SDK drift")
+          PYEOF
+
       - name: Patch rpf_extractor Linux OpenSSL
         run: |
           set -euo pipefail
@@ -365,11 +526,16 @@ jobs:
           # Replicates the "linux-release" preset from CMakePresets.json, plus
           # CMAKE_MODULE_PATH so the FindPythonInterp.cmake shim is discovered.
           # rexglue-sdk-main uses std::expected (C++23), so bump the standard.
+          # CMAKE_SYSTEM_PROCESSOR must be explicit: the chainload toolchain
+          # only cache-sets it when cache is empty, and without it rexglue's
+          # thirdparty CMake leaves IS_X86_64 FALSE, dropping FFmpeg x86
+          # init sources and failing the final link (ff_*_x86 undefined).
           cmake -S . -B out/build/linux-release \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=23 \
             -DLIBERTY_RECOMP_X86_MARCH=x86-64-v2 \
+            -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_CXX_FLAGS="-D__cpp_lib_expected=202202L" \
             -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=TRUE \

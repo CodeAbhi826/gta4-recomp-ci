@@ -58,6 +58,57 @@ jobs:
       - name: Clone LibertyRecomp
         run: git clone --depth 1 https://github.com/OZORDI/LibertyRecomp.git src
 
+      - name: Patch heap.cpp for top-level o1heap v2
+        run: |
+          set -euo pipefail
+          # Root cause: top-level src/thirdparty/o1heap is v2
+          # (O1HEAP_ALIGNMENT=sizeof(void*)*4=32, no o1heapReallocate) and its
+          # CMake target wins over glue's nested v3 copy (guarded by
+          # if(NOT TARGET o1heap)), so rexruntime links v2. heap.cpp was
+          # written against v3 (16-byte SizeHeader, o1heapReallocate).
+          # Patch heap.cpp to the v2 ABI actually linked: widen SizeHeader
+          # to 32 bytes and emulate o1heapReallocate (shrink in place,
+          # else o1heapAllocate+copy+free; existing !new_ptr fallback still
+          # handles cross-segment growth).
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/glue/rexglue-sdk-main/src/kernel/crt/heap.cpp")
+          s = p.read_text()
+          old_struct = """struct SizeHeader {
+            uint64_t requested_size;
+            uint64_t reserved;  // padding to O1HEAP_ALIGNMENT
+          };"""
+          new_struct = """struct SizeHeader {
+            uint64_t requested_size;
+            uint64_t reserved;
+            uint64_t reserved2;
+            uint64_t reserved3;
+          };"""
+          assert old_struct in s, "SizeHeader pattern not found (upstream drift?)"
+          s = s.replace(old_struct, new_struct, 1)
+          old_zero = "    hdr->reserved = 0;"
+          assert old_zero in s, "hdr->reserved zeroing not found"
+          s = s.replace(old_zero, "    hdr->reserved = 0;\n    hdr->reserved2 = 0;\n    hdr->reserved3 = 0;", 1)
+          old_realloc = "  void* new_ptr = o1heapReallocate(segment->heap, real_host, new_size + kHeaderSize);"
+          new_realloc = """  void* new_ptr = nullptr;
+              if (new_size <= old_size) {
+                new_ptr = real_host;
+              } else {
+                new_ptr = o1heapAllocate(segment->heap, new_size + kHeaderSize);
+                if (new_ptr) {
+                  std::memcpy(static_cast<uint8_t*>(new_ptr) + kHeaderSize,
+                              static_cast<uint8_t*>(real_host) + kHeaderSize, old_size);
+                  o1heapFree(segment->heap, real_host);
+                }
+              }"""
+          assert old_realloc in s, "o1heapReallocate call not found (upstream drift?)"
+          s = s.replace(old_realloc, new_realloc, 1)
+          p.write_text(s)
+          print("patched heap.cpp for o1heap v2")
+          PYEOF
+          sed -n '36,45p' src/glue/rexglue-sdk-main/src/kernel/crt/heap.cpp
+          grep -n "o1heapReallocate(segment" src/glue/rexglue-sdk-main/src/kernel/crt/heap.cpp && exit 1 || echo "o1heapReallocate call removed OK"
+
       - name: Fetch submodules and vcpkg
         working-directory: src
         run: python3 tools/setup_repo.py

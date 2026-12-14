@@ -25,7 +25,7 @@ jobs:
             libxinerama-dev libxext-dev libxkbcommon-dev libxcb-render0-dev libxcb-shm0-dev libxss-dev \
             libwayland-dev wayland-protocols libdecor-0-dev \
             libasound2-dev libpulse-dev libdbus-1-dev libusb-1.0-0-dev \
-            libssl-dev libvulkan-dev nasm python3 spirv-tools glslang-tools
+            libssl-dev libvulkan-dev nasm python3 spirv-tools glslang-tools ccache
           clang --version | head -2
           cmake --version | head -1
           # Ensure ld.lld symlink exists for clang's -fuse-ld=lld.
@@ -51,6 +51,21 @@ jobs:
           key: cmake-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
             cmake-${{ runner.os }}-
+
+      # ccache: the build-dir cache above misses on every sha-keyed run and
+      # the ~30 python patch steps rewrite sources (new mtimes), so ninja
+      # rebuilds nearly all 2735 targets (~43 min). ccache keys on content
+      # (preprocessed source + flags), so patch churn and sha changes do not
+      # bust it; the giant generated guest TUs are byte-identical between
+      # runs and become cache hits. First run populates (~same duration);
+      # subsequent runs should drop the Build step to a few minutes.
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('src/CMakeLists.txt', 'src/glue/rexglue-sdk-main/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
 
       - name: Patch x86 march to cache var (x86-64-v2)
         run: |
@@ -995,7 +1010,14 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=x64-linux \
             -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$PWD/toolchains/linux-clang.cmake" \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_MODULE_PATH="$PWD/cmake-modules"
+          ccache --version | head -1
+          ccache --set-config=max_size=4G || true
+          ccache --set-config=compression=true || true
+          ccache --zero-stats >/dev/null 2>&1 || true
+          ccache --show-stats | head -8 || true
 
       - name: Build
         working-directory: src
@@ -1013,6 +1035,8 @@ jobs:
           grep -E "error:|FAILED:" ../build.log | head -300 || true
           echo "=== build log tail ==="
           tail -200 ../build.log
+          echo "=== ccache stats ==="
+          ccache --print-stats 2>/dev/null | head -25 || ccache --show-stats 2>/dev/null | head -25 || true
           exit $rc
 
       - name: Upload build log

@@ -840,6 +840,32 @@ jobs:
           PYEOF
           grep -n "LIBERTY_NATIVE_OBJECT_NULL_GUARD" src/glue/rexglue-sdk-main/src/system/xobject.cpp | head -3
           grep -n "LIBERTY_OBDEREF_NULL_GUARD" src/glue/rexglue-sdk-main/src/kernel/xboxkrnl/xboxkrnl_ob.cpp | head -3
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p3 = Path("src/glue/rexglue-sdk-main/src/kernel/xboxkrnl/xboxkrnl_ob.cpp")
+          s3 = p3.read_text()
+          if "LIBERTY_OBREF_TYPE_LENIENT" in s3:
+              print("obref type leniency already present")
+          else:
+              old3 = ("    if (expected_type && object_type_ptr != expected_type) {\n"
+                      "      return X_STATUS_OBJECT_TYPE_MISMATCH;\n"
+                      "    }")
+              assert s3.count(old3) == 1, "ObRef type-check anchor not found"
+              new3 = ("    if (expected_type && object_type_ptr != expected_type) {\n"
+                      "      // LIBERTY_OBREF_TYPE_LENIENT: retail guest passes its TU-layout\n"
+                      "      // ExThreadObjectType VA (0x1001b-class) which never equals\n"
+                      "      // rexglue's KernelGuestGlobals-derived expected_type, so every\n"
+                      "      // by-handle reference fails STATUS_OBJECT_TYPE_MISMATCH and the\n"
+                      "      // guest object pointer is never written (thread creation then\n"
+                      "      // resumes a null object). Handle lookup already succeeded;\n"
+                      "      // proceed without the type gate. Proven under gdb (eax=C0000024,\n"
+                      "      // outObj left 0; zeroing type arg lets guest threads run).\n"
+                      "    }")
+              s3 = s3.replace(old3, new3, 1)
+              p3.write_text(s3)
+              print("added ObReferenceObjectByHandle type leniency")
+          PYEOF
+          grep -n "LIBERTY_OBREF_TYPE_LENIENT" src/glue/rexglue-sdk-main/src/kernel/xboxkrnl/xboxkrnl_ob.cpp | head -3
 
       - name: Optional postprocess skip (LIBERTY_NO_POSTPROCESS) for ANV-crash GPUs
         run: |

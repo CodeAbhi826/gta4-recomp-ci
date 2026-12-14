@@ -616,6 +616,32 @@ jobs:
           PYEOF
           grep -n "x86-64-v2 build: AVX not required" src/LibertyRecomp/main.cpp | head
 
+      - name: Optional postprocess skip (LIBERTY_NO_POSTPROCESS) for ANV-crash GPUs
+        run: |
+          set -euo pipefail
+          # ANV (Mesa 26.3.1) segfaults inside plume createGraphicsPipeline while
+          # PostProcessRenderer creates its TAA/SMAA/bloom pipelines on UHD600.
+          # All Apply* entry points guard on m_initialized, so skipping init is
+          # safe: runtime-toggle it via env LIBERTY_NO_POSTPROCESS=1.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/gpu/video.cpp")
+          s = p.read_text()
+          if "LIBERTY_NO_POSTPROCESS" in s:
+              print("postprocess skip already present")
+          else:
+              old = "    PostProcess::InitializePostProcessRenderer(\n        g_device.get(),"
+              assert s.count(old) == 1, "postprocess init anchor not found"
+              new = ("    if (std::getenv(\"LIBERTY_NO_POSTPROCESS\")) { LOG_WARNING(\"[Video] PostProcess init skipped via LIBERTY_NO_POSTPROCESS\"); } else\n"
+                     "    PostProcess::InitializePostProcessRenderer(\n        g_device.get(),")
+              s = s.replace(old, new, 1)
+              if "#include <cstdlib>" not in s:
+                  s = s.replace('#include "video.h"', '#include "video.h"\n#include <cstdlib>', 1)
+              p.write_text(s)
+              print("added LIBERTY_NO_POSTPROCESS skip around InitializePostProcessRenderer")
+          PYEOF
+          grep -n "LIBERTY_NO_POSTPROCESS" src/LibertyRecomp/gpu/video.cpp | head -3
+
       - name: Fetch submodules and vcpkg
         working-directory: src
         run: python3 tools/setup_repo.py

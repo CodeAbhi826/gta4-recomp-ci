@@ -649,6 +649,38 @@ jobs:
           PYEOF
           grep -n "LIBERTY_GOT_MPROTECT" src/LibertyRecomp/main.cpp | head -3
 
+      - name: Entry-point fallback to recomp xstart (unpatched XEX)
+        run: |
+          set -euo pipefail
+          # Raw (installer-unpatched) XEX header entry (0x829A0860) has no
+          # recompiled function registered, so XThread::Execute fails lookup
+          # and the guest thread exits instantly (watchdog: did not start).
+          # The installer normally patches entry to the recomp xstart
+          # (0x82A11290). Fall back to xstart when the header entry is absent.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/glue/rexglue-sdk-main/src/system/kernel_state.cpp")
+          s = p.read_text()
+          if "LIBERTY_ENTRY_FALLBACK" in s:
+              print("entry fallback already present")
+          else:
+              old = ("  auto thread = object_ref<XThread>(new XThread(\n"
+                     "      this, module->stack_size(), 0, module->entry_point(), 0, X_CREATE_SUSPENDED, true, true));")
+              assert s.count(old) == 1, "entry anchor not found"
+              new = ("  // LIBERTY_ENTRY_FALLBACK: unpatched XEX entry has no registered function.\n"
+                     "  uint32_t liberty_entry = module->entry_point();\n"
+                     "  if (!emulator_->function_dispatcher()->GetFunction(liberty_entry) &&\n"
+                     "      emulator_->function_dispatcher()->GetFunction(0x82A11290)) {\n"
+                     "    liberty_entry = 0x82A11290;\n"
+                     "  }\n"
+                     "  auto thread = object_ref<XThread>(new XThread(\n"
+                     "      this, module->stack_size(), 0, liberty_entry, 0, X_CREATE_SUSPENDED, true, true));")
+              s = s.replace(old, new, 1)
+              p.write_text(s)
+              print("added entry fallback to xstart in PrepareModuleLaunch")
+          PYEOF
+          grep -n "LIBERTY_ENTRY_FALLBACK" src/glue/rexglue-sdk-main/src/system/kernel_state.cpp | head -3
+
       - name: Optional postprocess skip (LIBERTY_NO_POSTPROCESS) for ANV-crash GPUs
         run: |
           set -euo pipefail

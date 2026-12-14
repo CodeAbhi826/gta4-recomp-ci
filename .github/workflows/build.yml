@@ -681,6 +681,101 @@ jobs:
           PYEOF
           grep -n "LIBERTY_ENTRY_FALLBACK" src/glue/rexglue-sdk-main/src/system/kernel_state.cpp | head -3
 
+      - name: Make guest image writable + restore GTA CRT lock init (xstart faults)
+        run: |
+          set -euo pipefail
+          # Two retail-startup faults on Linux, both proven under gdb:
+          # 1) Some guest image segments stay RX/RO (guest 0x83150000-0x831f0000
+          #    is r--s); retail xstart writes CRT data at 0x831e5cec and SIGSEGVs.
+          #    mprotect the guest image arena RW before LaunchModule.
+          # 2) GTA IV's CRT lock/list pair at guest 0x82B1F728 loads all-zero
+          #    (lock_count=0 at +0x10, list sentinel=0 at +0x1C), so the first
+          #    RtlEnterCriticalSection waits forever and the onexit-list walk
+          #    dereferences node 0. Restore the retail static init up front:
+          #    lock_count=-1, sentinel words self-linked to 0x82B1F744.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/main.cpp")
+          s = p.read_text()
+          if "LIBERTY_GUEST_IMAGE_RW" in s:
+              print("guest image RW already present")
+          else:
+              old = "    auto main_xthread = rt->LaunchModule();"
+              assert s.count(old) == 1, "LaunchModule anchor not found"
+              new = ("    // LIBERTY_GUEST_IMAGE_RW: some guest image segments stay RX/RO on\n"
+                     "    // Linux (e.g. guest 0x83150000-0x831f0000 r--s); retail xstart\n"
+                     "    // writes CRT data there and SIGSEGVs. Arena RW up front.\n"
+                     "    {\n"
+                     "        char* liberty_img = reinterpret_cast<char*>(g_memory.base + 0x80000000);\n"
+                     "        mprotect(liberty_img, 0x10000000, PROT_READ | PROT_WRITE);\n"
+                     "        // LIBERTY_CRT_LOCK_INIT: restore retail static init for the CRT\n"
+                     "        // lock/list pair at guest 0x82B1F728 (loads all-zero):\n"
+                     "        // lock_count=-1 at +0x10, sentinel at +0x1C/+0x20 self-linked.\n"
+                     "        uint32_t* liberty_lock_count = reinterpret_cast<uint32_t*>(g_memory.base + 0x82B1F738);\n"
+                     "        *liberty_lock_count = __builtin_bswap32(0xFFFFFFFFu);\n"
+                     "        uint32_t* liberty_list_head = reinterpret_cast<uint32_t*>(g_memory.base + 0x82B1F744);\n"
+                     "        liberty_list_head[0] = __builtin_bswap32(0x82B1F744u);\n"
+                     "        liberty_list_head[1] = __builtin_bswap32(0x82B1F744u);\n"
+                     "    }\n"
+                     "    auto main_xthread = rt->LaunchModule();")
+              s = s.replace(old, new, 1)
+              if "#include <sys/mman.h>" not in s:
+                  s = s.replace("#include <cstdio>", "#include <cstdio>\n#include <sys/mman.h>  // LIBERTY_GUEST_IMAGE_RW", 1)
+              p.write_text(s)
+              print("added guest image RW + CRT lock init before LaunchModule")
+          PYEOF
+          grep -n "LIBERTY_GUEST_IMAGE_RW\|LIBERTY_CRT_LOCK_INIT" src/LibertyRecomp/main.cpp | head -4
+
+      - name: Handle zero-initialized RtlCriticalSection (embedded GTA IV CS)
+        run: |
+          set -euo pipefail
+          # GTA IV pre-initializes its CRT critical section in embedded data as
+          # all-zero and never calls RtlInitializeCriticalSection, so
+          # lock_count reads 0 where rexglue expects the initialized -1; Enter
+          # then increments to 1 and waits on an event nobody signals (guest
+          # main thread blocks forever in xstart). Claim initialization
+          # atomically when the section is still fully zeroed. Proven under
+          # gdb: forcing lock_count=-1 on first Enter lets xstart proceed.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/glue/rexglue-sdk-main/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp")
+          s = p.read_text()
+          if "LIBERTY_ZERO_CS_INIT" in s:
+              print("zero CS init already present")
+          else:
+              helper = ("// LIBERTY_ZERO_CS_INIT: zero-initialized (embedded-data) critical\n"
+                        "// sections have lock_count=0; claim the initialized -1 state\n"
+                        "// atomically so the normal Enter protocol below applies.\n"
+                        "static void libertyEnsureCriticalSectionInitialized(X_RTL_CRITICAL_SECTION* cs) {\n"
+                        "  if (cs->header.type == 0 && cs->owning_thread == 0 &&\n"
+                        "      cs->recursion_count == 0 &&\n"
+                        "      rex::thread::atomic_cas(0, -1, &cs->lock_count)) {\n"
+                        "    cs->header.type = 1;  // EventSynchronizationObject (auto reset)\n"
+                        "  }\n"
+                        "}\n"
+                        "\n")
+              old_enter = "void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {"
+              assert s.count(old_enter) == 1, "RtlEnter anchor not found"
+              s = s.replace(old_enter, helper + old_enter, 1)
+              old_body = ("void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {\n"
+                          "  uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();")
+              assert s.count(old_body) == 1, "RtlEnter body anchor not found"
+              new_body = ("void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {\n"
+                          "  libertyEnsureCriticalSectionInitialized(cs);\n"
+                          "  uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();")
+              s = s.replace(old_body, new_body, 1)
+              old_try = ("u32 RtlTryEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {\n"
+                         "  uint32_t thread = XThread::GetCurrentThread()->guest_object();")
+              assert s.count(old_try) == 1, "RtlTryEnter anchor not found"
+              new_try = ("u32 RtlTryEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {\n"
+                         "  libertyEnsureCriticalSectionInitialized(cs);\n"
+                         "  uint32_t thread = XThread::GetCurrentThread()->guest_object();")
+              s = s.replace(old_try, new_try, 1)
+              p.write_text(s)
+              print("added zero-CS init claim to Enter/TryEnter")
+          PYEOF
+          grep -n "LIBERTY_ZERO_CS_INIT\|libertyEnsureCriticalSectionInitialized" src/glue/rexglue-sdk-main/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp | head -5
+
       - name: Optional postprocess skip (LIBERTY_NO_POSTPROCESS) for ANV-crash GPUs
         run: |
           set -euo pipefail

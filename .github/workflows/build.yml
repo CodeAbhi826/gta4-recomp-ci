@@ -616,6 +616,39 @@ jobs:
           PYEOF
           grep -n "x86-64-v2 build: AVX not required" src/LibertyRecomp/main.cpp | head
 
+      - name: mprotect GOT page before GPU-context store (Linux RX fault)
+        run: |
+          set -euo pipefail
+          # main.cpp patches the GPU-context GOT entry in guest memory at
+          # 0x82000768. On Linux the image page stays RX (LookupHeap Protect
+          # does not make it writable here), so the store SIGSEGVs right after
+          # "XEX loaded". mprotect the GOT page RW before storing (oracle-only
+          # workaround; upstream Windows path is unaffected by the extra call).
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/LibertyRecomp/main.cpp")
+          s = p.read_text()
+          if "LIBERTY_GOT_MPROTECT" in s:
+              print("GOT mprotect already present")
+          else:
+              old = ("            uint32_t* gotEntry = reinterpret_cast<uint32_t*>(g_memory.base + GOT_GPU_CONTEXT);\n"
+                     "            *gotEntry = __builtin_bswap32(GPU_CONTEXT_GLOBAL);")
+              assert s.count(old) == 1, "GOT store anchor not found"
+              new = ("            uint32_t* gotEntry = reinterpret_cast<uint32_t*>(g_memory.base + GOT_GPU_CONTEXT);\n"
+                     "            // LIBERTY_GOT_MPROTECT: guest image page is RX on Linux; make it writable.\n"
+                     "            {\n"
+                     "                const uintptr_t page = reinterpret_cast<uintptr_t>(gotEntry) & ~uintptr_t(0xFFF);\n"
+                     "                mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE);\n"
+                     "            }\n"
+                     "            *gotEntry = __builtin_bswap32(GPU_CONTEXT_GLOBAL);")
+              s = s.replace(old, new, 1)
+              if "#include <sys/mman.h>" not in s:
+                  s = s.replace("#include <cstdio>", "#include <cstdio>\n#include <sys/mman.h>  // LIBERTY_GOT_MPROTECT", 1)
+              p.write_text(s)
+              print("added GOT page mprotect before store")
+          PYEOF
+          grep -n "LIBERTY_GOT_MPROTECT" src/LibertyRecomp/main.cpp | head -3
+
       - name: Optional postprocess skip (LIBERTY_NO_POSTPROCESS) for ANV-crash GPUs
         run: |
           set -euo pipefail

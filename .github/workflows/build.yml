@@ -785,11 +785,13 @@ jobs:
       - name: Guard GetNativeObject against null guest object pointers
         run: |
           set -euo pipefail
-          # Guests call KeSetBasePriorityThread/KeResumeThread with a null
-          # thread pointer on uninitialized paths; assert_not_null is a no-op
-          # in release and GetNativeObject derefs the null header (SIGSEGV in
-          # librexruntime, proven under gdb with TU8 patched image). Return an
-          # empty object_ref instead — callers already null-check the result.
+          # Guests call KeSetBasePriorityThread/KeResumeThread/ObDereferenceObject
+          # with null object pointers on uninitialized paths; assert_not_null is
+          # a no-op in release and GetNativeObject derefs the null header
+          # (SIGSEGV in librexruntime, proven under gdb with TU8 patched image).
+          # Guest-null (VA 0) translates to the arena base host pointer, so the
+          # guard must cover both host-null and guest-null. Callers already
+          # null-check the returned object_ref.
           python3 - <<'PYEOF'
           from pathlib import Path
           p = Path("src/glue/rexglue-sdk-main/src/system/xobject.cpp")
@@ -806,13 +808,38 @@ jobs:
                      "  // LIBERTY_NATIVE_OBJECT_NULL_GUARD: null guest object pointers\n"
                      "  // (uninitialized kernel-object paths) return no object instead\n"
                      "  // of dereferencing a null header; callers already null-check.\n"
-                     "  if (!native_ptr) return object_ref<XObject>();\n"
+                     "  // Guest VA 0 translates to the arena base host pointer, which\n"
+                     "  // is a guard page — treat it as null too.\n"
+                     "  if (!native_ptr ||\n"
+                     "      native_ptr == kernel_state->memory()->TranslateVirtual(0)) {\n"
+                     "    return object_ref<XObject>();\n"
+                     "  }\n"
                      "  assert_not_null(native_ptr);")
               s = s.replace(old, new, 1)
               p.write_text(s)
               print("added GetNativeObject null guard")
+          # ObDereferenceObject: guest VA 0 must not reach TranslateVirtual.
+          p2 = Path("src/glue/rexglue-sdk-main/src/kernel/xboxkrnl/xboxkrnl_ob.cpp")
+          s2 = p2.read_text()
+          if "LIBERTY_OBDEREF_NULL_GUARD" in s2:
+              print("obdereference null guard already present")
+          else:
+              old2 = ("  // Check if a dummy value from ObReferenceObjectByHandle.\n"
+                      "  if (native_ptr == 0xDEADF00D) {")
+              assert s2.count(old2) == 1, "ObDereferenceObject anchor not found"
+              new2 = ("  // LIBERTY_OBDEREF_NULL_GUARD: guest VA 0 (uninitialized object\n"
+                      "  // paths) would translate to the arena guard page.\n"
+                      "  if (native_ptr == 0) {\n"
+                      "    return 0;\n"
+                      "  }\n"
+                      "  // Check if a dummy value from ObReferenceObjectByHandle.\n"
+                      "  if (native_ptr == 0xDEADF00D) {")
+              s2 = s2.replace(old2, new2, 1)
+              p2.write_text(s2)
+              print("added ObDereferenceObject null guard")
           PYEOF
           grep -n "LIBERTY_NATIVE_OBJECT_NULL_GUARD" src/glue/rexglue-sdk-main/src/system/xobject.cpp | head -3
+          grep -n "LIBERTY_OBDEREF_NULL_GUARD" src/glue/rexglue-sdk-main/src/kernel/xboxkrnl/xboxkrnl_ob.cpp | head -3
 
       - name: Optional postprocess skip (LIBERTY_NO_POSTPROCESS) for ANV-crash GPUs
         run: |

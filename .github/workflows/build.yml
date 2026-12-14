@@ -882,6 +882,42 @@ jobs:
           PYEOF
           grep -n "LIBERTY_OBREF_TYPE_LENIENT" src/glue/rexglue-sdk-main/src/kernel/xboxkrnl/xboxkrnl_ob.cpp | head -3
 
+      - name: EXPERIMENT delay worker guest entry (init-ordering race probe)
+        run: |
+          set -euo pipefail
+          # Diagnostic: worker Thread33 runs manager updates (sub_82A3EDA8)
+          # before the main thread's device-init chain reaches pool init
+          # (sub_824F50F0 -> sub_82A3E910 -> sub_82A4F258), crashing in the
+          # pool allocator on *(desc+16)==0. Retail 360 scheduling masks
+          # the race; host threads run truly parallel. Hold non-main guest
+          # entry 3s so main init can complete first. If boot proceeds past
+          # the pool allocs, the race is confirmed and a targeted sync
+          # replaces this sleep. Provenance: gdb breakpoints showed the
+          # whole F50F0 chain never entered before the crash (oracle_status).
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/glue/rexglue-sdk-main/src/system/xthread.cpp")
+          s = p.read_text()
+          if "LIBERTY_THREAD_DELAY_EXPERIMENT" in s:
+              print("thread delay experiment already present")
+          else:
+              old_inc = "#include <thread>\n"
+              assert s.count(old_inc) == 1, "thread include anchor"
+              s = s.replace(old_inc, "#include <thread>\n#include <chrono>\n", 1)
+              old = ("  // Dispatch any APCs that were queued before the thread was created first.\n"
+                     "  DeliverAPCs();\n")
+              assert s.count(old) == 1, "DeliverAPCs anchor"
+              new = (old +
+                     "  // LIBERTY_THREAD_DELAY_EXPERIMENT (diagnostic, remove after probe)\n"
+                     "  if (!main_thread_ && guest_thread_) {\n"
+                     "    std::this_thread::sleep_for(std::chrono::milliseconds(3000));\n"
+                     "  }\n")
+              s = s.replace(old, new, 1)
+              p.write_text(s)
+              print("added worker-entry delay experiment")
+          PYEOF
+          grep -n "LIBERTY_THREAD_DELAY_EXPERIMENT" src/glue/rexglue-sdk-main/src/system/xthread.cpp | head -3
+
       - name: Optional postprocess skip (LIBERTY_NO_POSTPROCESS) for ANV-crash GPUs
         run: |
           set -euo pipefail

@@ -44,16 +44,6 @@ jobs:
       # creates src/ first, which makes `git clone ... src` fail with
       # "destination path 'src' already exists". hashFiles('src/...') also needs
       # the clone present.
-      - name: Cache vcpkg packages
-        uses: actions/cache@v4
-        with:
-          path: |
-            src/thirdparty/vcpkg/packages
-            src/thirdparty/vcpkg/installed
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('src/thirdparty/vcpkg/vcpkg.json', 'src/thirdparty/vcpkg/ports/**') }}
-          restore-keys: |
-            vcpkg-${{ runner.os }}-
-
       - name: Cache cmake build dir
         uses: actions/cache@v4
         with:

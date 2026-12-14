@@ -37,6 +37,13 @@ jobs:
           else echo "ERROR: no ld.lld found" && exit 1; fi
           ld.lld --version | head -1
 
+      - name: Clone LibertyRecomp
+        run: git clone --depth 1 https://github.com/OZORDI/LibertyRecomp.git src
+
+      # Cache steps MUST run after clone: restoring src/out/build/linux-release
+      # creates src/ first, which makes `git clone ... src` fail with
+      # "destination path 'src' already exists". hashFiles('src/...') also needs
+      # the clone present.
       - name: Cache vcpkg packages
         uses: actions/cache@v4
         with:
@@ -54,9 +61,6 @@ jobs:
           key: cmake-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
             cmake-${{ runner.os }}-
-
-      - name: Clone LibertyRecomp
-        run: git clone --depth 1 https://github.com/OZORDI/LibertyRecomp.git src
 
       - name: Patch x86 march to cache var (x86-64-v2)
         run: |

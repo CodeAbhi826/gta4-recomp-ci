@@ -782,6 +782,38 @@ jobs:
           PYEOF
           grep -n "LIBERTY_ZERO_CS_INIT\|libertyEnsureCriticalSectionInitialized" src/glue/rexglue-sdk-main/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp | head -5
 
+      - name: Guard GetNativeObject against null guest object pointers
+        run: |
+          set -euo pipefail
+          # Guests call KeSetBasePriorityThread/KeResumeThread with a null
+          # thread pointer on uninitialized paths; assert_not_null is a no-op
+          # in release and GetNativeObject derefs the null header (SIGSEGV in
+          # librexruntime, proven under gdb with TU8 patched image). Return an
+          # empty object_ref instead — callers already null-check the result.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("src/glue/rexglue-sdk-main/src/system/xobject.cpp")
+          s = p.read_text()
+          if "LIBERTY_NATIVE_OBJECT_NULL_GUARD" in s:
+              print("native object null guard already present")
+          else:
+              old = ("object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* native_ptr,\n"
+                     "                                             int32_t as_type) {\n"
+                     "  assert_not_null(native_ptr);")
+              assert s.count(old) == 1, "GetNativeObject anchor not found"
+              new = ("object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* native_ptr,\n"
+                     "                                             int32_t as_type) {\n"
+                     "  // LIBERTY_NATIVE_OBJECT_NULL_GUARD: null guest object pointers\n"
+                     "  // (uninitialized kernel-object paths) return no object instead\n"
+                     "  // of dereferencing a null header; callers already null-check.\n"
+                     "  if (!native_ptr) return object_ref<XObject>();\n"
+                     "  assert_not_null(native_ptr);")
+              s = s.replace(old, new, 1)
+              p.write_text(s)
+              print("added GetNativeObject null guard")
+          PYEOF
+          grep -n "LIBERTY_NATIVE_OBJECT_NULL_GUARD" src/glue/rexglue-sdk-main/src/system/xobject.cpp | head -3
+
       - name: Optional postprocess skip (LIBERTY_NO_POSTPROCESS) for ANV-crash GPUs
         run: |
           set -euo pipefail

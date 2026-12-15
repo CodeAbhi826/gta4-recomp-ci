@@ -224,16 +224,12 @@ jobs:
           manifest="$(find "$RUNNER_TEMP/xexext" -name Module.manifest | head -1)"
           test -n "$manifest" || { echo "FATAL: XEXLoaderWV Module.manifest not found in zip (layout changed?)"; find "$RUNNER_TEMP/xexext" | head -50; exit 1; }
           extdir="$(dirname "$manifest")"
-          mkdir -p "$GHIDRA_HOME/Extensions"
-          cp -r "$extdir" "$GHIDRA_HOME/Extensions/XEXLoaderWV"
-          # Ghidra 12.1.3 headless did NOT register the loader from <install>/Extensions
-          # (run 49478118237: "Invalid loader name specified"). Install into every
-          # candidate extension location: <install>/Ghidra/Extensions and the user
-          # settings dir (~/.config/ghidra/ghidra_12.1.3_PUBLIC/Extensions).
-          mkdir -p "$GHIDRA_HOME/Ghidra/Extensions" "$HOME/.config/ghidra/ghidra_12.1.3_PUBLIC/Extensions"
-          cp -r "$extdir" "$GHIDRA_HOME/Ghidra/Extensions/XEXLoaderWV" || true
+          # ONE copy only, in the user settings dir. Ghidra 12.1.3 discovery dirs are
+          # <userSettingsDir>/Extensions and <install>/Ghidra/Extensions; <install>/Extensions
+          # is inert (zip archive dir). Two discovered copies of module XEXLoaderWV collide
+          # fatally ("Multiple modules collided", run 49479208306). User dir is the GUI channel.
+          mkdir -p "$HOME/.config/ghidra/ghidra_12.1.3_PUBLIC/Extensions"
           cp -r "$extdir" "$HOME/.config/ghidra/ghidra_12.1.3_PUBLIC/Extensions/XEXLoaderWV"
-          echo "--- installed extension ---"; find "$GHIDRA_HOME/Extensions/XEXLoaderWV" | head -20
           echo "--- user extensions ---"; find "$HOME/.config/ghidra/ghidra_12.1.3_PUBLIC/Extensions" | head -20
 
       - name: Write pdata-bounded DumpAll2 script
@@ -464,11 +460,27 @@ jobs:
           # foreign-VA address list are exactly what produced 70.5% halt_baddata.
           # Loader LoadSpec (PowerPC:BE:64:A2ALT-32addr:default) and its built-in
           # .pdata processing stand; DumpAll2 then bounds every function.
+          # Cheap registration probe (~30s): -loader takes the SIMPLE CLASS NAME
+          # (LoaderService.getLoaderClassByName matches getSimpleName(), never the
+          # display name "XEX Loader by Warranty Voider" — runs 49478118237/49479208306
+          # died on exactly that). /bin/true has no XEX load spec, so a correct setup
+          # fails the import only AFTER the XEX loader runs; exit code is meaningless
+          # (headless exits 0 on failed import) — grep the log.
+          mkdir -p "$RUNNER_TEMP/probe"
+          "$GHIDRA_HOME/support/analyzeHeadless" "$RUNNER_TEMP/probe" Probe \
+            -import /bin/true -noanalysis -overwrite \
+            -loader XEXLoaderWVLoader -deleteProject > "$RUNNER_TEMP/probe.log" 2>&1 || true
+          if grep -q "Invalid loader name specified" "$RUNNER_TEMP/probe.log"; then
+            echo "FATAL: XEXLoaderWVLoader not registered"; tail -40 "$RUNNER_TEMP/probe.log"; exit 1
+          fi
+          grep -q "XEX Loader: Checking Signature" "$RUNNER_TEMP/probe.log" \
+            || { echo "FATAL: probe did not reach XEX loader"; tail -40 "$RUNNER_TEMP/probe.log"; exit 1; }
+          echo "PROBE PASS: XEXLoaderWVLoader registered"
           mkdir -p "$RUNNER_TEMP/proj" "$GITHUB_WORKSPACE/out"
           rc=0
           "$GHIDRA_HOME/support/analyzeHeadless" "$RUNNER_TEMP/proj" GTAIVXEXV3 \
             -import "$XEX_PATH" \
-            -loader "XEX Loader by Warranty Voider" \
+            -loader XEXLoaderWVLoader \
             -noanalysis \
             -scriptPath "$RUNNER_TEMP/scripts" \
             -postScript "DumpAll2.java" "$GITHUB_WORKSPACE/out" \
@@ -478,8 +490,8 @@ jobs:
           grep -E "Using Loader:|Using Language/Compiler:|\[PDATA\]|\[CREATE\] done|\[RESULT\]" \
             "$GITHUB_WORKSPACE/out/ghidra_stdout.txt" \
             | sed "s/^.*DumpAll2.java> //" | head -40 || true
-          grep -q "Using Loader: XEX Loader by Warranty Voider" "$GITHUB_WORKSPACE/out/ghidra_stdout.txt" \
-            || { echo "FATAL: wrong/absent loader in log (extension not registered?)"; exit 1; }
+          grep -q "XEX Loader: Checking Signature" "$GITHUB_WORKSPACE/out/ghidra_stdout.txt" \
+            || { echo "FATAL: XEX loader did not run (see ghidra_stdout.txt)"; exit 1; }
           grep -q "\[RESULT\]" "$GITHUB_WORKSPACE/out/ghidra_stdout.txt" \
             || { echo "FATAL: DumpAll2 produced no [RESULT] (pdata missing? script abort?)"; exit 1; }
           if grep -q "FATAL" "$GITHUB_WORKSPACE/out/ghidra_stdout.txt"; then

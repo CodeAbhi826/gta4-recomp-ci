@@ -207,7 +207,7 @@ jobs:
           fi
           echo "$GHIDRA_SHA256  $dl/$GHIDRA_ZIP" | sha256sum -c -
           unzip -q "$dl/$GHIDRA_ZIP" -d "$RUNNER_TEMP/ghidra-root"
-          GHIDRA_HOME="$(find "$RUNNER_TEMP/ghidra-root" -maxdepth 2 -name analyzeHeadless -path '*support*' | head -1 | xargs -r dirname | xargs -r dirname)"
+          GHIDRA_HOME="$(find "$RUNNER_TEMP/ghidra-root" -maxdepth 3 -name analyzeHeadless -path '*support*' | head -1 | xargs -r dirname | xargs -r dirname)"
           test -n "$GHIDRA_HOME" || { echo "FATAL: Ghidra install dir not found"; exit 1; }
           echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
           ls "$GHIDRA_HOME"

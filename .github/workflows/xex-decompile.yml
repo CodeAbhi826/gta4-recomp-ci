@@ -1,0 +1,558 @@
+# =============================================================================
+# xex_ghidra_workflow.yml — PROPER full decompile of GTA IV default.xex
+#
+# Target location in repo CodeAbhi826/gta4-recomp-ci (private):
+#     .github/workflows/xex-ghidra.yml
+#
+# PURPOSE
+#   Replace the failed Kaggle dump "v2" (70.5% of functions contain
+#   halt_baddata: 33,101 / 46,943 functions, 46,831 halt tokens), whose
+#   provenance (inspected locally) was:
+#     * Input: default_dec.bin — a RECONSTRUCTED PE (18,808,832 B), loaded
+#       through Ghidra's PeLoader forced to PowerPC:BE:32:default.
+#     * Function starts: xex_func_addrs.txt (38,060 addrs) created via
+#       DumpAll.java createMissing(): 32,240 created, 432 skipped, 5,388 FAILED.
+#     * BUT those addresses belong to the rexglue/XEX load image, not to the
+#       reconstructed PE's VA space: only 763/38,060 exactly match the PE's
+#       .pdata begins (chance level, no uniform VA delta exists), 3,288 fall
+#       outside the PE's code sections entirely, and 45,447/46,943 dumped
+#       functions start in the INTERIOR of .pdata functions (median body
+#       8-32 bytes vs .pdata median 200 bytes). Functions were therefore
+#       created mid-stream at wrong addresses with unbounded bodies; the
+#       decompiler followed wild flow ("Could not follow disassembly flow
+#       into non-existing memory", "Unable to read bytes at ram:39xxxxxx")
+#       and emitted halt_baddata while still reporting "completed"
+#       (findex claimed ok=46,943 failed=0). Halt share was NOT concentrated
+#       in .pdata functions (67% halt) vs non-.pdata (71%) — everything broke.
+#
+# FIX (this workflow)
+#   1. Load the ORIGINAL tracked data/default.xex (encrypted+LZX XEX2) with
+#      the XEXLoaderWV Ghidra extension — authoritative XEX section VAs,
+#      in-loader decryption/decompression, built-in .pdata processing
+#      ("Process .pdata" default true). No PeLoader, no forced processor:
+#      loader LoadSpec is PowerPC:BE:64:A2ALT-32addr:default.
+#   2. -noanalysis (no speculative Function Start Search / switch analysis
+#      creating fragment functions). The postScript re-reads .pdata from the
+#      loaded program and (re)creates ONLY bounded functions:
+#      [begin, next_begin) for every .pdata entry, disassembly limited to
+#      that range, so flow can never run into garbage/non-existing memory.
+#   3. Decompile everything, 60 s/function timeout (same as v2 script),
+#      and count halt_baddata tokens PER FUNCTION (v2's ok/fail status was
+#      blind to this). findex gains halt_count + pdata-flag columns.
+#   4. Upload shards+findex+log ALWAYS, then a metric step fails the job
+#      loudly if (halt|fail|error) share > 5% (v2 baseline: 70.5%).
+#
+# INPUT PROVENANCE (how game files enter CI — verified in build.yml)
+#   build.yml never downloads game files. The private repo TRACKS
+#   data/default.xex (11,841,536 B, sha256 pinned below) and actions/checkout
+#   brings it into every run; build.yml simply never references it (LibertyRecomp
+#   runtime input). This workflow reuses exactly that path — no new
+#   redistribution, no release/artifact fetch needed. (Repo README: file is
+#   from the owner's own USA disc, used only as build input.)
+#
+# .PDATA FACTS (parsed locally from the decrypted PE + XEX headers)
+#   * default.xex: XEX2, module_flags=1 (LZX-compressed), header block
+#     0x3000 B, 15 optional-header entries; entry opt 0x10100 -> 0x829A0860,
+#     image-base opt 0x10201 -> 0x82000000, TLS opt 0x20104 -> block @0x1DE0
+#     (contains .tls VA 0x83148600). Data blocks are encrypted+compressed, so
+#     .pdata is NOT directly parseable from the .xex — it becomes readable
+#     only after decryption/decompression (which the loader does; our script
+#     then reads the mapped .pdata block from the loaded program).
+#   * Decrypted PE .pdata section: 196,104 B = 24,513 entries x 8 bytes BE
+#     {beginVA u32, packed u32}. Begins strictly monotonic unique, all inside
+#     executable sections (.text 24,418 + BINK 95), first 0x82120000, last
+#     0x82A138C8 in PE space. Derived sizes (next_begin-begin): min 12,
+#     median 200, mean 383, max 35,256. The packed word is NOT used as an end
+#     (next-begin is the safe bound; verified against packed>>8 hypotheses —
+#     no exact decode, so we do not invent one).
+#   * PE exception directory (dir[3]) RVA 0xE6200 size 0x2FE08 agrees; Ghidra's
+#     PE loader rejects it ("Exception Data unsupported architecture: 0x1f2")
+#     — another reason v2 got no .pdata functions from its loader.
+#
+# RUNTIME / RAM ESTIMATE (assumptions stated)
+#   Runner: ubuntu-24.04 hosted = 16 GB RAM, 4 vCPU (same as build.yml;
+#   ubuntu-latest currently maps to 24.04). Job timeout 350 min (build.yml parity).
+#   Basis: v2 wall clock ~990 s on Kaggle 4-CPU (log t=24.5s -> 1014s) for
+#   import + full autoanalysis (105 s) + createMissing(38k) + decompile of
+#   46,943 TINY functions (median body 8 B) => >60 fn/s for tiny bodies.
+#   v3 decompiles 24,513 real functions (median 200 B). ASSUMPTION: real-body
+#   throughput 3-15 fn/s (bytes-per-function ~7-25x v2, fewer functions).
+#   => decompile 27 min - 2.3 h, central ~1 h; import+disassembly ~10 min;
+#   downloads ~3-6 min. Total well under 350 min unless 60 s timeouts cluster
+#   (v2: 0 timeouts in 46,943). Worst case is bounded only by the gate.
+#   RAM: JVM MAXMEM=12G (launch.properties) leaves ~4 GB for OS/native
+#   decompiler on the 16 GB runner. Image is 18.8 MB / 24.5k functions —
+#   a few GB heap is typical; 12G is headroom, not need. If OOM-killed
+#   (exit 137 in log), drop to 10G.
+#   Disk: runners have ~123 GB free (after the free-disk step copied from
+#   build.yml). Ghidra 569 MB + project ~1-3 GB + C output est. 150-400 MB
+#   (v2 tiny-body dump was 52 MB). Fine.
+#   Acceleration option if too slow (not in v1): matrix-split the decompile
+#   by .pdata index range into 4 jobs, each re-importing (~5 min overhead).
+#
+# RESIDUAL RISKS (honest list)
+#   * VMX128: Xbox 360 Xenon has VMX128 extensions stock PPC sleigh may not
+#     decode; undefined instructions also yield halt_baddata. XEXLoaderWV's
+#     A2ALT-32addr variant is the loader author's choice for X360 and may
+#     cover more than BE:32:default did. If the >5% gate trips ONLY on
+#     VMX128-heavy functions, follow-up is a VMX128-capable processor/ext
+#     (e.g. Xenon360 extension eval) — the gate+findex (entry addresses)
+#     make that diagnosable from the artifact alone.
+#   * XEXLoaderWV is a third-party extension (zeroKilo/XEXLoaderWV, warranty-voider
+#     lineage). Pinned to the release matching Ghidra 12.1.3 exactly; README
+#     warns cross-version compat is not guaranteed — bump the PAIR together.
+#   * Extension install assumes the release zip contains a Module.manifest
+#     directory; the step finds it generically and fails loudly otherwise.
+# =============================================================================
+
+name: xex-ghidra-full-decompile
+
+on:
+  workflow_dispatch:
+    inputs:
+      halt_gate_percent:
+        description: "Fail job if (halt+fail+error) function share exceeds this %"
+        required: true
+        default: "5"
+
+# Expensive manual job: never run two at once.
+concurrency:
+  group: xex-ghidra-full-decompile
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # --- Pinned Ghidra 12.1.3 (exact pair with XEXLoaderWV 12.1.3 below) ---
+  # Asset + sha256 from NSA Ghidra release Ghidra_12.1.3_build (verified via
+  # GitHub API digest + release body). NOTE: v2 Kaggle run used 12.1.4
+  # (ghidra_12.1.4_PUBLIC_20260921.zip, 569,649,598 B,
+  # sha256 ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db) —
+  # if bumping to 12.1.4, there is no published XEXLoaderWV 12.1.4 build;
+  # use the 12.2 pair or rebuild the extension. Do not mix versions.
+  GHIDRA_ZIP: ghidra_12.1.3_PUBLIC_20260817.zip
+  GHIDRA_SHA256: "93a5d11a9ad510622acaaf908c556a7b9b764d338e78a7567f3689bf5081fd54"
+  GHIDRA_URL: https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.3_build/ghidra_12.1.3_PUBLIC_20260817.zip
+  # --- Pinned XEXLoaderWV 12.1.3 extension (zeroKilo/XEXLoaderWV) ---
+  XEXLOADER_ZIP: ghidra_12.1.3_PUBLIC_20260920_XEXLoaderWV.zip
+  XEXLOADER_SHA256: "afdaf425bb8e16706f28a453a836ac84fcd0d5000f93a2275a02105807d030a3"
+  XEXLOADER_URL: https://github.com/zeroKilo/XEXLoaderWV/releases/download/12.1.3/ghidra_12.1.3_PUBLIC_20260920_XEXLoaderWV.zip
+  # --- Tracked input (private repo data/default.xex; sha256 measured locally,
+  #     identical for /mnt/storage/Projects/GTA/tmp/oracle/game/default.xex) ---
+  XEX_PATH: data/default.xex
+  XEX_SHA256: "586f29cdf8c6c06115ec007d2aa3ee4f39c0c22a5a508209138a6df0efa0ac37"
+  XEX_SIZE: "11841536"
+  DECOMP_TIMEOUT_SEC: "60"
+  JVM_MAXMEM: "12G"
+
+jobs:
+  decompile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space (same as build.yml)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h /
+
+      - name: Verify tracked default.xex input
+        run: |
+          set -euo pipefail
+          test -f "$XEX_PATH" || { echo "FATAL: $XEX_PATH missing after checkout (is .xex tracked/LFS-pulled?)"; exit 1; }
+          size="$(stat -c %s "$XEX_PATH")"
+          [ "$size" = "$XEX_SIZE" ] || { echo "FATAL: $XEX_PATH size $size != $XEX_SIZE"; exit 1; }
+          echo "$XEX_SHA256  $XEX_PATH" | sha256sum -c -
+          # Light structural preflight (mirrors local parse; .pdata itself is
+          # inside encrypted+LZX data blocks and only readable post-load).
+          python3 - <<'PYEOF'
+          import struct, os
+          d = open(os.environ["XEX_PATH"], "rb").read(0x3000)
+          u32 = lambda o: struct.unpack_from(">I", d, o)[0]
+          assert d[:4] == b"XEX2", d[:4]
+          print(f"XEX2 module_flags={u32(4):#x} size_of_headers={u32(8):#x}")
+          opts = {}
+          for i in range(u32(0x14)):
+              t, v = u32(0x18 + i * 8), u32(0x18 + i * 8 + 4)
+              opts[t] = v
+          print(f"optional_headers={len(opts)} entry={opts.get(0x00010100,0):#x} "
+                f"image_base={opts.get(0x00010201,0):#x}")
+          assert opts.get(0x00010100) == 0x829A0860, "unexpected XEX entry point"
+          assert opts.get(0x00010201) == 0x82000000, "unexpected XEX image base"
+          print("XEX preflight OK (entry/image-base match local parse)")
+          PYEOF
+
+      - name: Install JDK 21 (Ghidra 12.1.x requirement; v2 ran on 21.0.12)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: false
+
+      - name: Cache Ghidra zip
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dl/${{ env.GHIDRA_ZIP }}
+          key: ghidra-${{ env.GHIDRA_SHA256 }}
+
+      - name: Install pinned Ghidra 12.1.3 + XEXLoaderWV 12.1.3
+        run: |
+          set -euo pipefail
+          java -version 2>&1 | head -3
+          mkdir -p "$RUNNER_TEMP/dl"
+          dl="$RUNNER_TEMP/dl"
+          if [ ! -f "$dl/$GHIDRA_ZIP" ]; then
+            curl -sSL -o "$dl/$GHIDRA_ZIP" "$GHIDRA_URL"
+          fi
+          echo "$GHIDRA_SHA256  $dl/$GHIDRA_ZIP" | sha256sum -c -
+          unzip -q "$dl/$GHIDRA_ZIP" -d "$RUNNER_TEMP/ghidra-root"
+          GHIDRA_HOME="$(find "$RUNNER_TEMP/ghidra-root" -maxdepth 2 -name analyzeHeadless -path '*support*' | head -1 | xargs -r dirname | xargs -r dirname)"
+          test -n "$GHIDRA_HOME" || { echo "FATAL: Ghidra install dir not found"; exit 1; }
+          echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
+          ls "$GHIDRA_HOME"
+          # JVM heap: 12G of the runner's 16G (see header estimate). analyzeHeadless
+          # heap comes from support/launch.properties MAXMEM, not -Xmx on cmdline.
+          sed -i -E "s/^MAXMEM=.*/MAXMEM=$JVM_MAXMEM/" "$GHIDRA_HOME/support/launch.properties"
+          grep '^MAXMEM=' "$GHIDRA_HOME/support/launch.properties"
+
+          curl -sSL -o "$dl/$XEXLOADER_ZIP" "$XEXLOADER_URL"
+          echo "$XEXLOADER_SHA256  $dl/$XEXLOADER_ZIP" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/xexext" && mkdir -p "$RUNNER_TEMP/xexext"
+          unzip -q "$dl/$XEXLOADER_ZIP" -d "$RUNNER_TEMP/xexext"
+          manifest="$(find "$RUNNER_TEMP/xexext" -name Module.manifest | head -1)"
+          test -n "$manifest" || { echo "FATAL: XEXLoaderWV Module.manifest not found in zip (layout changed?)"; find "$RUNNER_TEMP/xexext" | head -50; exit 1; }
+          extdir="$(dirname "$manifest")"
+          mkdir -p "$GHIDRA_HOME/Extensions"
+          cp -r "$extdir" "$GHIDRA_HOME/Extensions/XEXLoaderWV"
+          echo "--- installed extension ---"; find "$GHIDRA_HOME/Extensions/XEXLoaderWV" | head -20
+
+      - name: Write pdata-bounded DumpAll2 script
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/scripts" "$GITHUB_WORKSPACE/out"
+          cat > "$RUNNER_TEMP/scripts/DumpAll2.java" <<'JEOF'
+          // DumpAll2 — pdata-bounded full decompile dump (successor to v2 DumpAll).
+          // Contract: functions are (re)created ONLY at .pdata begins with explicit
+          // bodies [begin, next_begin); disassembly is limited to that range so flow
+          // cannot escape into garbage. Every function is decompiled (60s timeout)
+          // and halt_baddata tokens in the C output are COUNTED (v2 counted only
+          // decompileCompleted(), which is true even when output is halt_baddata).
+          // Outputs to arg0 dir: gta4_full_part{0,1,2}.c, gta4_findex.tsv, dump_stats.txt
+          // findex columns: entry name size status halt_count shard in_pdata
+          // status: ok (completed, 0 halt) | halt (completed, >0 halt) | fail | error:<msg>
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.*;
+          import ghidra.app.script.GhidraScript;
+          import ghidra.app.decompiler.DecompInterface;
+          import ghidra.app.decompiler.DecompileResults;
+          import ghidra.app.cmd.disassemble.DisassembleCommand;
+          import ghidra.program.model.address.Address;
+          import ghidra.program.model.address.AddressSet;
+          import ghidra.program.model.listing.*;
+          import ghidra.program.model.mem.MemoryBlock;
+          import ghidra.program.model.symbol.SourceType;
+
+          public class DumpAll2 extends GhidraScript {
+              private static String clean(String s) {
+                  if (s == null) return "";
+                  return s.replace("\t", "_").replace("\n", "_").replace("\r", "_");
+              }
+              private static int countSub(String hay, String needle) {
+                  int n = 0, i = 0;
+                  while ((i = hay.indexOf(needle, i)) >= 0) { n++; i += needle.length(); }
+                  return n;
+              }
+
+              // Read .pdata block: 8-byte BE entries {beginVA u32, packed u32}.
+              // Returns sorted begins; ends are next-begin (last: block end).
+              private java.util.List<Long> readPdataBegins() throws Exception {
+                  MemoryBlock pdata = null;
+                  for (MemoryBlock b : currentProgram.getMemory().getBlocks()) {
+                      if (b.getName().toLowerCase().contains("pdata")) { pdata = b; break; }
+                  }
+                  if (pdata == null) throw new IllegalStateException(".pdata block not found in loaded program");
+                  long len = pdata.getSize();
+                  if (len < 8 || len > 64L * 1024 * 1024) throw new IllegalStateException("implausible .pdata size " + len);
+                  byte[] buf = new byte[(int) len];
+                  pdata.getBytes(pdata.getStart(), buf);
+                  java.util.List<Long> begins = new java.util.ArrayList<>();
+                  for (int off = 0; off + 8 <= buf.length; off += 8) {
+                      long va = ((buf[off] & 0xFFL) << 24) | ((buf[off+1] & 0xFFL) << 16)
+                              | ((buf[off+2] & 0xFFL) << 8) | (buf[off+3] & 0xFFL);
+                      begins.add(va);
+                  }
+                  long prev = -1;
+                  for (long v : begins) {
+                      if (v <= prev) throw new IllegalStateException(".pdata begins not strictly increasing at " + Long.toHexString(v));
+                      prev = v;
+                  }
+                  println("[PDATA] block=" + pdata.getName() + " start=" + pdata.getStart()
+                          + " size=" + len + " entries=" + begins.size());
+                  return begins;
+              }
+
+              private boolean inExecBlock(Address a) {
+                  MemoryBlock b = currentProgram.getMemory().getBlock(a);
+                  return b != null && b.isExecute();
+              }
+
+              private void createBoundedFunctions(java.util.List<Long> begins) throws Exception {
+                  FunctionManager fm = currentProgram.getFunctionManager();
+                  int created = 0, removed = 0, skipped = 0, failed = 0;
+                  long t0 = System.currentTimeMillis();
+                  int tx = currentProgram.startTransaction("pdata-bounded function creation");
+                  try {
+                      for (int i = 0; i < begins.size(); i++) {
+                          if (monitor.isCancelled()) break;
+                          Address begin = toAddr(begins.get(i));
+                          Address endExcl;
+                          if (i + 1 < begins.size()) endExcl = toAddr(begins.get(i + 1));
+                          else {
+                              MemoryBlock b = currentProgram.getMemory().getBlock(begin);
+                              endExcl = b.getEnd().add(1);
+                          }
+                          long size = endExcl.getOffset() - begin.getOffset();
+                          if (size < 4 || size > 0x100000 || !inExecBlock(begin)) { skipped++; continue; }
+                          AddressSet body = new AddressSet(begin, endExcl.add(-1));
+                          // Remove any existing function covering this begin (entry at
+                          // begin: loader-created, will be recreated bounded; entry
+                          // before begin: fragment covering us — bounded recreate wins).
+                          Function existing = fm.getFunctionContaining(begin);
+                          if (existing != null) {
+                              fm.removeFunction(existing.getEntryPoint());
+                              removed++;
+                          }
+                          try {
+                              // Always (re)run bounded flow disassembly: the loader may
+                              // have disassembled only the entry instruction, and a body
+                              // set without instructions decompiles to halt_baddata.
+                              DisassembleCommand dc = new DisassembleCommand(begin, body, true);
+                              dc.applyTo(currentProgram, monitor);
+                              if (getInstructionAt(begin) == null) { failed++; continue; }
+                              fm.createFunction("FUN_" + Long.toHexString(begin.getOffset()),
+                                      begin, body, SourceType.ANALYSIS);
+                              created++;
+                          } catch (Exception e) { failed++; }
+                          if ((i + 1) % 2000 == 0) {
+                              println("[CREATE] " + (i + 1) + "/" + begins.size() + " created=" + created
+                                      + " removed=" + removed + " skipped=" + skipped + " failed=" + failed
+                                      + " elapsed_ms=" + (System.currentTimeMillis() - t0));
+                          }
+                      }
+                  } finally {
+                      currentProgram.endTransaction(tx, true);
+                  }
+                  println("[CREATE] done created=" + created + " removed=" + removed
+                          + " skipped=" + skipped + " failed=" + failed
+                          + " elapsed_ms=" + (System.currentTimeMillis() - t0));
+                  if (created == 0) throw new IllegalStateException("no functions created from .pdata");
+                  // Stash counts for stats file (single script run, fields via system props is overkill:
+                  // printed [CREATE] line is parsed/confirmed by the workflow log grep).
+              }
+
+              @Override
+              public void run() throws Exception {
+                  long t0 = System.currentTimeMillis();
+                  String[] a = getScriptArgs();
+                  String outDir = (a != null && a.length > 0) ? a[0] : ".";
+                  java.util.List<Long> begins = readPdataBegins();
+                  java.util.Set<Long> beginSet = new java.util.HashSet<>(begins);
+                  createBoundedFunctions(begins);
+
+                  FunctionManager fm = currentProgram.getFunctionManager();
+                  DecompInterface decomp = new DecompInterface();
+                  decomp.openProgram(currentProgram);
+                  int total = fm.getFunctionCount();
+                  println("[FULL] functions: " + total + " language=" + currentProgram.getLanguageID()
+                          + " compiler=" + currentProgram.getCompilerSpec().getCompilerSpecID());
+                  BufferedWriter[] shards = new BufferedWriter[3];
+                  for (int i = 0; i < 3; i++) {
+                      shards[i] = new BufferedWriter(new FileWriter(new File(outDir, "gta4_full_part" + i + ".c")
+                              .getAbsolutePath()), 1 << 20);
+                  }
+                  BufferedWriter idxOut = new BufferedWriter(new FileWriter(new File(outDir, "gta4_findex.tsv")
+                          .getAbsolutePath()), 1 << 20);
+                  BufferedWriter stats = new BufferedWriter(new FileWriter(new File(outDir, "dump_stats.txt")
+                          .getAbsolutePath()), 1 << 12);
+                  int ok = 0, halted = 0, failed = 0, errors = 0, haltTokens = 0, index = 0;
+                  try {
+                      stats.write("pdata_entries=" + begins.size() + "\n");
+                      stats.write("functions_total=" + total + "\n");
+                      stats.write("language=" + currentProgram.getLanguageID() + "\n");
+                      stats.write("compiler=" + currentProgram.getCompilerSpec().getCompilerSpecID() + "\n");
+                      idxOut.write("entry\tname\tsize\tstatus\thalt_count\tshard\tin_pdata\n");
+                      FunctionIterator it = fm.getFunctions(true);
+                      while (it.hasNext() && !monitor.isCancelled()) {
+                          Function fn = it.next();
+                          int shard = (total > 0) ? (int) (((long) index * 3L) / (long) total) : 0;
+                          if (shard > 2) shard = 2;
+                          String ep = fn.getEntryPoint().toString();
+                          String nm = fn.getName();
+                          long sz = fn.getBody().getNumAddresses();
+                          long epOff = fn.getEntryPoint().getOffset();
+                          int inP = beginSet.contains(epOff) ? 1 : 0;
+                          String status; int haltCount = 0;
+                          try {
+                              DecompileResults res = decomp.decompileFunction(fn, 60, monitor);
+                              if (res != null && res.decompileCompleted() && res.getDecompiledFunction() != null) {
+                                  String body = res.getDecompiledFunction().getC();
+                                  haltCount = countSub(body, "halt_baddata");
+                                  String header = "// === " + nm + " @ " + ep + " (size=" + sz + ") ===\n";
+                                  shards[shard].write(header); shards[shard].write(body); shards[shard].write("\n");
+                                  if (haltCount > 0) { status = "halt"; halted++; haltTokens += haltCount; }
+                                  else { status = "ok"; ok++; }
+                              } else {
+                                  String fail = "// === FAILED " + nm + " @ " + ep + " (size=" + sz + ") ===\n";
+                                  shards[shard].write(fail);
+                                  status = "fail"; failed++;
+                              }
+                          } catch (Exception e) {
+                              String fail = "// === ERROR " + nm + " @ " + ep + " (size=" + sz + ") "
+                                      + clean(String.valueOf(e)) + " ===\n";
+                              try { shards[shard].write(fail); } catch (Exception ignored) { }
+                              status = "error"; errors++;
+                          }
+                          idxOut.write(ep + "\t" + clean(nm) + "\t" + sz + "\t" + status + "\t"
+                                  + haltCount + "\t" + shard + "\t" + inP + "\n");
+                          index++;
+                          if (index % 500 == 0) {
+                              idxOut.flush();
+                              for (BufferedWriter w : shards) w.flush();
+                              println("[FULL] " + index + "/" + total + " ok=" + ok + " halt=" + halted
+                                      + " fail=" + failed + " errors=" + errors
+                                      + " elapsed_ms=" + (System.currentTimeMillis() - t0));
+                          }
+                      }
+                      stats.write("seen=" + index + "\n");
+                      stats.write("ok=" + ok + "\n");
+                      stats.write("halt_functions=" + halted + "\n");
+                      stats.write("halt_tokens=" + haltTokens + "\n");
+                      stats.write("fail=" + failed + "\n");
+                      stats.write("errors=" + errors + "\n");
+                      stats.write("elapsed_ms=" + (System.currentTimeMillis() - t0) + "\n");
+                      double badShare = total > 0 ? 100.0 * (halted + failed + errors) / total : 100.0;
+                      stats.write("bad_share_percent=" + String.format(java.util.Locale.US, "%.3f", badShare) + "\n");
+                      println("[RESULT] total=" + total + " seen=" + index + " ok=" + ok + " halt=" + halted
+                              + " halt_tokens=" + haltTokens + " fail=" + failed + " errors=" + errors
+                              + " bad_share_percent=" + String.format(java.util.Locale.US, "%.3f", badShare));
+                  } finally {
+                      idxOut.flush(); idxOut.close();
+                      for (BufferedWriter w : shards) { try { w.flush(); w.close(); } catch (Exception ignored) { } }
+                      stats.flush(); stats.close();
+                  }
+              }
+          }
+          JEOF
+          wc -l "$RUNNER_TEMP/scripts/DumpAll2.java"
+
+      - name: Headless import (XEX loader, .pdata default-on) + bounded decompile dump
+        run: |
+          set -uo pipefail
+          # Deliberately NO -loader PeLoader, NO -processor/-cspec override, and
+          # -noanalysis: v2's forced PowerPC:BE:32:default + full autoanalysis +
+          # foreign-VA address list are exactly what produced 70.5% halt_baddata.
+          # Loader LoadSpec (PowerPC:BE:64:A2ALT-32addr:default) and its built-in
+          # .pdata processing stand; DumpAll2 then bounds every function.
+          mkdir -p "$RUNNER_TEMP/proj" "$GITHUB_WORKSPACE/out"
+          rc=0
+          "$GHIDRA_HOME/support/analyzeHeadless" "$RUNNER_TEMP/proj" GTAIVXEXV3 \
+            -import "$XEX_PATH" \
+            -loader "XEX Loader by Warranty Voider" \
+            -noanalysis \
+            -scriptPath "$RUNNER_TEMP/scripts" \
+            -postScript "DumpAll2.java" "$GITHUB_WORKSPACE/out" \
+            > "$GITHUB_WORKSPACE/out/ghidra_stdout.txt" 2> "$GITHUB_WORKSPACE/out/ghidra_stderr.txt" || rc=$?
+          echo "analyzeHeadless rc=$rc"
+          tail -60 "$GITHUB_WORKSPACE/out/ghidra_stdout.txt" || true
+          grep -E "Using Loader:|Using Language/Compiler:|\[PDATA\]|\[CREATE\] done|\[RESULT\]" \
+            "$GITHUB_WORKSPACE/out/ghidra_stdout.txt" \
+            | sed "s/^.*DumpAll2.java> //" | head -40 || true
+          grep -q "Using Loader: XEX Loader by Warranty Voider" "$GITHUB_WORKSPACE/out/ghidra_stdout.txt" \
+            || { echo "FATAL: wrong/absent loader in log (extension not registered?)"; exit 1; }
+          grep -q "\[RESULT\]" "$GITHUB_WORKSPACE/out/ghidra_stdout.txt" \
+            || { echo "FATAL: DumpAll2 produced no [RESULT] (pdata missing? script abort?)"; exit 1; }
+          if grep -q "FATAL" "$GITHUB_WORKSPACE/out/ghidra_stdout.txt"; then
+            echo "FATAL marker present in Ghidra log"; exit 1
+          fi
+          exit $rc
+
+      - name: Upload decompiled dump (always, even if gate/dump failed)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gta4-xex-fulldump-v3
+          path: |
+            out/gta4_full_part0.c
+            out/gta4_full_part1.c
+            out/gta4_full_part2.c
+            out/gta4_findex.tsv
+            out/dump_stats.txt
+            out/ghidra_stdout.txt
+            out/ghidra_stderr.txt
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Metric gate — fail loudly if halt_baddata share > threshold
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import collections, os, sys
+          gate = float(os.environ.get("GATE", "5"))
+          findex = "out/gta4_findex.tsv"
+          if not os.path.exists(findex):
+              print("FATAL: gta4_findex.tsv missing — dump did not run; see uploaded ghidra_stdout.txt")
+              sys.exit(1)
+          rows = []
+          with open(findex) as f:
+              header = f.readline().rstrip("\n").split("\t")
+              for line in f:
+                  parts = line.rstrip("\n").split("\t")
+                  if len(parts) >= 7:
+                      rows.append(parts)
+          total = len(rows)
+          if total == 0:
+              print("FATAL: findex has 0 functions")
+              sys.exit(1)
+          status = collections.Counter(r[3] for r in rows)
+          halt_tokens = sum(int(r[4]) for r in rows)
+          bad = status.get("halt", 0) + status.get("fail", 0) + status.get("error", 0)
+          share = 100.0 * bad / total
+          pdata_rows = [r for r in rows if r[6] == "1"]
+          pdata_bad = sum(1 for r in pdata_rows if r[3] != "ok")
+          pdata_share = 100.0 * pdata_bad / len(pdata_rows) if pdata_rows else float("nan")
+          print(f"functions_total={total} status={dict(status)}")
+          print(f"halt_tokens={halt_tokens} bad_functions={bad} bad_share_percent={share:.3f}")
+          print(f"pdata_functions={len(pdata_rows)} pdata_bad_share_percent={pdata_share:.3f}")
+          print("v2 baseline for comparison: 33101/46943 = 70.5% halt_baddata functions")
+          # Cross-check raw C shards (independent of findex bookkeeping).
+          raw = 0
+          for i in range(3):
+              p = f"out/gta4_full_part{i}.c"
+              if os.path.exists(p):
+                  with open(p, errors="ignore") as fh:
+                      raw += sum(l.count("halt_baddata") for l in fh)
+          print(f"raw halt_baddata tokens in shards={raw} (findex sum={halt_tokens})")
+          if raw != halt_tokens:
+              print("WARNING: shard/findex halt token counts differ (FAILED/ERROR headers carry no C; investigate)")
+          summary = (
+              f"## GTA IV XEX full decompile (v3)\n"
+              f"- functions: **{total}** (pdata: {len(pdata_rows)})\n"
+              f"- ok: {status.get('ok',0)}  halt: {status.get('halt',0)}  "
+              f"fail: {status.get('fail',0)}  error: {status.get('error',0)}\n"
+              f"- halt_baddata tokens: **{halt_tokens}**\n"
+              f"- bad share: **{share:.3f}%** (pdata-only {pdata_share:.3f}%), gate: >{gate}% = FAIL\n"
+              f"- v2 baseline: 70.5% halt functions\n"
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(summary)
+          if share > gate:
+              print(f"FATAL: bad share {share:.3f}% > gate {gate}% — dump is NOT a proper full decompile (see artifact findex entry addresses)")
+              sys.exit(1)
+          print("GATE PASS: bad share within threshold")
+          PYEOF
+        env:
+          GATE: ${{ inputs.halt_gate_percent }}

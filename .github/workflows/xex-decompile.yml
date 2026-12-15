@@ -189,7 +189,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: false
 
       - name: Cache Ghidra zip
         uses: actions/cache@v4

@@ -226,7 +226,15 @@ jobs:
           extdir="$(dirname "$manifest")"
           mkdir -p "$GHIDRA_HOME/Extensions"
           cp -r "$extdir" "$GHIDRA_HOME/Extensions/XEXLoaderWV"
+          # Ghidra 12.1.3 headless did NOT register the loader from <install>/Extensions
+          # (run 49478118237: "Invalid loader name specified"). Install into every
+          # candidate extension location: <install>/Ghidra/Extensions and the user
+          # settings dir (~/.config/ghidra/ghidra_12.1.3_PUBLIC/Extensions).
+          mkdir -p "$GHIDRA_HOME/Ghidra/Extensions" "$HOME/.config/ghidra/ghidra_12.1.3_PUBLIC/Extensions"
+          cp -r "$extdir" "$GHIDRA_HOME/Ghidra/Extensions/XEXLoaderWV" || true
+          cp -r "$extdir" "$HOME/.config/ghidra/ghidra_12.1.3_PUBLIC/Extensions/XEXLoaderWV"
           echo "--- installed extension ---"; find "$GHIDRA_HOME/Extensions/XEXLoaderWV" | head -20
+          echo "--- user extensions ---"; find "$HOME/.config/ghidra/ghidra_12.1.3_PUBLIC/Extensions" | head -20
 
       - name: Write pdata-bounded DumpAll2 script
         run: |

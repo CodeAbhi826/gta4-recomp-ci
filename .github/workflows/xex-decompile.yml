@@ -213,7 +213,8 @@ jobs:
           ls "$GHIDRA_HOME"
           # JVM heap: 12G of the runner's 16G (see header estimate). analyzeHeadless
           # heap comes from support/launch.properties MAXMEM, not -Xmx on cmdline.
-          sed -i -E "s/^MAXMEM=.*/MAXMEM=$JVM_MAXMEM/" "$GHIDRA_HOME/support/launch.properties"
+          sed -i -E "s/^#?[[:space:]]*MAXMEM=.*/MAXMEM=$JVM_MAXMEM/" "$GHIDRA_HOME/support/launch.properties"
+          grep -q '^MAXMEM=' "$GHIDRA_HOME/support/launch.properties" || echo "MAXMEM=$JVM_MAXMEM" >> "$GHIDRA_HOME/support/launch.properties"
           grep '^MAXMEM=' "$GHIDRA_HOME/support/launch.properties"
 
           curl -sSL -o "$dl/$XEXLOADER_ZIP" "$XEXLOADER_URL"

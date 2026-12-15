@@ -1019,6 +1019,63 @@ jobs:
           ccache --zero-stats >/dev/null 2>&1 || true
           ccache --show-stats | head -8 || true
 
+      - name: Patch video.cpp secondary PM4 builder no-op + drop WATCH instrumentation
+        run: |
+          set -euo pipefail
+          # Crash: worker XThreadAE5CD6C0 SIGSEGV in sub_82A48B90+84
+          # (`lbz r11,10941(r31)`, r31=0, fault 0x100002ABD), reached via
+          # sub_82A49458 <- sub_82A3EDA8. Native mode never initialises the
+          # Xenos ring, so the secondary command list's grow-buffer owner at
+          # device+0x3438 stays 0 and the packet builder dereferences NULL.
+          # 82A3EDA8 is the one PM4 builder the native-path no-op sweep missed.
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          p = Path("src/LibertyRecomp/gpu/video.cpp")
+          s = p.read_text()
+          if "PPC_FUNC_HOOK(sub_82A3EDA8)" in s:
+              print("sub_82A3EDA8 no-op: already applied")
+          else:
+              anchor = "PPC_FUNC_HOOK(sub_82A3DF60)\n{\n}"
+              assert s.count(anchor) == 1, "sub_82A3DF60 no-op anchor not found"
+              lines = [
+                  "",
+                  "",
+                  "// sub_82A3EDA8 - secondary PM4 grow-buffer builder (no-op)",
+                  "//",
+                  "// Crash proof (2026-12-15 CI artifact, gdb): worker XThreadAE5CD6C0",
+                  "// SIGSEGV in sub_82A48B90+84 (lbz r11,10941(r31), r31=0, fault",
+                  "// 0x100002ABD), reached sub_82A48B90 <- sub_82A49458 <- sub_82A3EDA8.",
+                  "// sub_82A3EDA8 builds packets into the secondary command list at",
+                  "// device+0x3428; sub_82A49458 reads the grow-buffer owner at",
+                  "// device+0x3438 and hands it to sub_82A48B90 as the allocator.",
+                  "// Native mode never initialises the Xenos ring (see the",
+                  "// sub_82A499B8 / sub_82A492A8 hooks), so that owner stays 0.",
+                  "//",
+                  "// Same class as the already-stubbed sub_82A3DF60 (device+0x33B0 ->",
+                  "// sub_82A49458), sub_82A49CB0, sub_82A46330, sub_82A46578.",
+                  "// Callers ignore r3 (sub_828C1228 reloads a global after the call)",
+                  "// and the CPU-visible path is owned by the high-level draw hooks.",
+                  "PPC_FUNC_HOOK(sub_82A3EDA8)",
+                  "{",
+                  "}",
+              ]
+              s = s.replace(anchor, anchor + "\n".join(lines), 1)
+              p.write_text(s)
+              print("sub_82A3EDA8 no-op: patched")
+
+          c = Path("src/LibertyRecomp/CMakeLists.txt")
+          cs = c.read_text()
+          watch = '    "patches/draw_pool_watchpoint.cpp"'
+          if watch in cs:
+              c.write_text(cs.replace(watch, '    # "patches/draw_pool_watchpoint.cpp"  # disabled: WATCH spam', 1))
+              print("draw_pool_watchpoint: compiled out")
+          else:
+              print("draw_pool_watchpoint: already disabled/absent")
+          PYEOF
+          grep -n "sub_82A3EDA8" src/LibertyRecomp/gpu/video.cpp | head -5
+          grep -n "draw_pool_watchpoint" src/LibertyRecomp/CMakeLists.txt | head -3
+
       - name: Build
         working-directory: src
         run: |
